@@ -80,3 +80,47 @@ def test_repomap_generation(tmp_path: Path):
     assert "class **User**" in map_str
     assert "app.py" in map_str
     assert "fn `main()`" in map_str
+
+
+def test_incremental_sqlite_index_skips_unchanged_files(tmp_path: Path):
+    from coder_agent.indexer.incremental import IncrementalIndexManager
+    from coder_agent.storage.db import SessionStore
+
+    (tmp_path / "alpha.py").write_text("def a(): return 1\n", encoding="utf-8")
+    (tmp_path / "beta.py").write_text("from alpha import a\ndef b(): return a()\n", encoding="utf-8")
+
+    store = SessionStore(tmp_path)
+    calls: list[str] = []
+
+    def spy_extract(p: Path, root: Path):
+        calls.append(p.name)
+        return extract_symbols_from_file(p, root)
+
+    mgr1 = IncrementalIndexManager(tmp_path, storage=store, extractor=spy_extract)
+    res1 = mgr1.sync()
+    assert res1.parsed_count == 2
+    assert res1.cached_count == 0
+    assert sorted(calls) == ["alpha.py", "beta.py"]
+
+    # Re-create manager with persisted SQLite store: zero files should be re-parsed
+    calls.clear()
+    mgr2 = IncrementalIndexManager(tmp_path, storage=store, extractor=spy_extract)
+    res2 = mgr2.sync()
+    assert res2.parsed_count == 0
+    assert res2.cached_count == 2
+    assert calls == []
+
+    # Edit beta.py: only beta.py is re-parsed
+    (tmp_path / "beta.py").write_text("from alpha import a\ndef b2(): return a() + 1\n", encoding="utf-8")
+    res3 = mgr2.sync()
+    assert res3.parsed_count == 1
+    assert res3.cached_count == 1
+    assert calls == ["beta.py"]
+    assert any(s.name == "b2" for s in res3.files["beta.py"].symbols)
+
+    # Delete alpha.py: deleted entry pruned from SQLite
+    (tmp_path / "alpha.py").unlink()
+    res4 = mgr2.sync()
+    assert res4.deleted_count == 1
+    assert "alpha.py" not in res4.files
+    assert "alpha.py" not in store.load_file_index()

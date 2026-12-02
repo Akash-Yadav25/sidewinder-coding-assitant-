@@ -2,31 +2,16 @@
 
 from __future__ import annotations
 
-import fnmatch
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from coder_agent.indexer.incremental import _is_excluded
 from coder_agent.types import ToolResult
 
 if TYPE_CHECKING:
     from coder_agent.config import Config
     from coder_agent.safety import SafetyGuard
     from coder_agent.ui import UI
-
-
-def _is_excluded(path: Path, base_dir: Path, exclude_patterns: list[str]) -> bool:
-    """Check if file or directory matches any exclusion pattern."""
-    rel = path.relative_to(base_dir).as_posix()
-    name = path.name
-
-    for pat in exclude_patterns:
-        if fnmatch.fnmatch(name, pat) or fnmatch.fnmatch(rel, pat):
-            return True
-        # Match pattern against parts (e.g. "node_modules" in sub/node_modules/...)
-        for part in path.parts:
-            if fnmatch.fnmatch(part, pat):
-                return True
-    return False
 
 
 def execute(

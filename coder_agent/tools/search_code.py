@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from coder_agent.indexer.search import HybridCodeSearch
 from coder_agent.tools.list_directory import _is_excluded
 from coder_agent.types import ToolResult
 
@@ -34,14 +35,16 @@ def execute(
     safety: SafetyGuard,
     ui: UI,
     config: Config,
+    runtime_context: dict[str, Any] | None = None,
 ) -> ToolResult:
-    """Search for regex patterns across project files."""
+    """Search workspace files using regex (default), hybrid (AST+BM25+graph), or symbol mode."""
     pattern_str = input_args.get("pattern")
     if not pattern_str:
         return ToolResult(tool_use_id="", content="Error: 'pattern' parameter is required", is_error=True)
 
     target_rel = input_args.get("path") or "."
     file_filter = input_args.get("file_pattern")
+    mode = str(input_args.get("mode", "regex") or "regex").strip().lower()
 
     try:
         target_path = safety.validate_path(target_rel, project_dir)
@@ -51,12 +54,55 @@ def execute(
     if not target_path.exists():
         return ToolResult(tool_use_id="", content=f"Error: Path does not exist: '{target_rel}'", is_error=True)
 
+    base_project = Path(project_dir).resolve()
+
+    if mode in ("hybrid", "symbol"):
+        exclude_set = set(getattr(config, "exclude_patterns", []) or []) | HybridCodeSearch.DEFAULT_EXCLUDES
+        storage = runtime_context.get("storage") if runtime_context else None
+        searcher = HybridCodeSearch(base_project, exclude_dirs=exclude_set, storage=storage)
+        raw_results = searcher.search(pattern_str, max_results=MAX_MATCHES, mode=mode)
+
+        try:
+            scope_rel = target_path.relative_to(base_project).as_posix()
+        except ValueError:
+            scope_rel = "."
+
+        filtered = []
+        for res in raw_results:
+            if scope_rel != ".":
+                if not (res.path == scope_rel or res.path.startswith(scope_rel.rstrip("/") + "/")):
+                    continue
+            if file_filter and not fnmatch.fnmatch(Path(res.path).name, file_filter):
+                continue
+            filtered.append(res)
+            if len(filtered) >= MAX_MATCHES:
+                break
+
+        if not filtered:
+            return ToolResult(
+                tool_use_id="",
+                content=f"No {mode} matches found for '{pattern_str}'.",
+            )
+
+        out_lines = [f"Found {len(filtered)} ranked {mode} match(es) for '{pattern_str}':"]
+        for res in filtered:
+            out_lines.append(
+                f"{res.path}:{res.line}: [{res.match_type} score={res.score:.2f}] {res.snippet}"
+            )
+        return ToolResult(tool_use_id="", content="\n".join(out_lines))
+
+    if mode != "regex":
+        return ToolResult(
+            tool_use_id="",
+            content=f"Error: Unsupported search_code mode '{mode}'. Use 'regex', 'hybrid', or 'symbol'.",
+            is_error=True,
+        )
+
     try:
         regex = re.compile(pattern_str, re.MULTILINE)
     except re.error as e:
         return ToolResult(tool_use_id="", content=f"Error: Invalid regular expression: {e}", is_error=True)
 
-    base_project = Path(project_dir).resolve()
     matches: list[str] = []
     files_scanned = 0
 

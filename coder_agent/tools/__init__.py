@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Callable
 
 from coder_agent.mcp.registry import MCPRegistry
 from coder_agent.tools import (
+    code_dependencies,
     delete_file,
     edit_file,
     git_diff,
@@ -48,6 +49,7 @@ class ToolRegistry:
             "run_tests": run_tests.execute,
             "run_linter": run_linter.execute,
             "verify_output": verify_output.execute,
+            "inspect_dependencies": code_dependencies.execute,
         }
 
         # Discover & register MCP tools if configured
@@ -76,6 +78,7 @@ class ToolRegistry:
         tool_call: ToolCall,
         allowed_tools: set[str] | None = None,
         timeout_override: float | None = None,
+        runtime_context: dict | None = None,
     ) -> ToolResult:
         """Dispatch a tool call to its respective handler."""
         if allowed_tools is not None and tool_call.name not in allowed_tools:
@@ -110,13 +113,16 @@ class ToolRegistry:
                 input_args["timeout"] = capped
 
         try:
-            result: ToolResult = handler(
-                input_args=input_args,
-                project_dir=self.project_dir,
-                safety=self.safety,
-                ui=self.ui,
-                config=self.config,
-            )
+            call_kwargs = {
+                "input_args": input_args,
+                "project_dir": self.project_dir,
+                "safety": self.safety,
+                "ui": self.ui,
+                "config": self.config,
+            }
+            if tool_call.name in ("run_tests", "search_code") and runtime_context is not None:
+                call_kwargs["runtime_context"] = runtime_context
+            result: ToolResult = handler(**call_kwargs)
             result.tool_use_id = tool_call.id
             return result
         except Exception as e:

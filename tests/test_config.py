@@ -19,13 +19,18 @@ class TestConfig:
 
     def test_load_defaults(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
         monkeypatch.chdir(tmp_path)
-        monkeypatch.delenv("CODER_AGENT_PROVIDER", raising=False)
-        monkeypatch.delenv("CODER_AGENT_MODEL", raising=False)
-        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+        for key in (
+            "CODER_AGENT_PROVIDER",
+            "CODER_AGENT_MODEL",
+            "CODER_AGENT_BEDROCK_MODEL",
+            "ANTHROPIC_API_KEY",
+        ):
+            monkeypatch.delenv(key, raising=False)
 
         cfg = load_config({})
-        assert cfg.provider == "anthropic"
-        assert cfg.model == DEFAULT_MODELS["anthropic"]
+        assert cfg.provider == "bedrock"
+        assert cfg.provider_source == "default"
+        assert cfg.model == DEFAULT_MODELS["bedrock"]
         assert cfg.approval_mode == "destructive"
         assert cfg.max_iterations == 40
         assert cfg.max_tokens == 8192

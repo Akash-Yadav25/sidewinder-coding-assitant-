@@ -62,12 +62,44 @@ def test_input_session_slash_commands_catalog(mock_ui):
     commands = session.SLASH_COMMANDS
     expected = [
         "/help", "/diff", "/undo", "/commit", "/compact", "/cost",
-        "/model", "/phase", "/plan", "/reasoning", "/runs", "/resume",
+        "/model", "/context", "/index", "/phase", "/plan", "/reasoning", "/runs", "/resume",
         "/history", "/reset", "/config", "/clear", "/exit", "/quit",
     ]
     for cmd in expected:
         assert cmd in commands
         assert len(commands[cmd]) > 0
+
+
+def test_input_session_model_autocomplete_filtered_by_credentials(mock_ui, monkeypatch):
+    from coder_agent.config import Config
+
+    for var in (
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "AWS_PROFILE",
+        "AWS_DEFAULT_PROFILE",
+        "AWS_BEARER_TOKEN_BEDROCK",
+        "AWS_WEB_IDENTITY_TOKEN_FILE",
+        "ANTHROPIC_API_KEY",
+        "AZURE_OPENAI_ENDPOINT",
+        "AZURE_OPENAI_API_KEY",
+        "OLLAMA_BASE_URL",
+        "OLLAMA_API_KEY",
+        "CODER_AGENT_OLLAMA_MODEL",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(
+        "coder_agent.providers.registry._has_boto3_credentials", lambda region: False
+    )
+    monkeypatch.setenv("AZURE_OPENAI_ENDPOINT", "https://demo.openai.azure.com")
+    monkeypatch.setenv("AZURE_OPENAI_API_KEY", "az-secret")
+
+    cfg = Config(provider="bedrock")
+    session = InteractiveInputSession(mock_ui, config=cfg)
+    assert "/model azure:gpt-4o" in session.completer.words
+    assert not any(w.startswith("/model anthropic:") for w in session.completer.words)
+    assert not any(w.startswith("/model bedrock:") for w in session.completer.words)
 
 
 def test_input_session_completer(mock_ui):

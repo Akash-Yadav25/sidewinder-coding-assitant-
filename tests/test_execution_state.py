@@ -331,3 +331,41 @@ class TestPoliciesAndControl:
         assert [r.tool_use_id for r in msgs[-1]["results"]] == ["tc_1", "tc_2"]
         assert all(r.is_error for r in msgs[-1]["results"])
         assert mgr.state.message_watermark_id > id_a
+
+    def test_validate_blocks_completion_when_only_impacted_tests_ran(self, tmp_path: Path):
+        cfg = Config(project_dir=str(tmp_path), completion_policy="standard")
+        mgr = ExecutionStateManager.create("s_val", "Task", "pav", cfg)
+        mgr.transition(ExecutionStatus.INITIALIZING, trigger="init")
+        mgr.transition(ExecutionStatus.RUNNING, trigger="start")
+
+        mgr.state.files_modified.append("main.py")
+        mgr.loop_detector.record_outcome(
+            ToolCall(id="e1", name="edit_file", input={"path": "main.py"}), is_error=False
+        )
+        # Passing impacted subset sets partial_tests_only_after_last_mutation
+        mgr.loop_detector.record_outcome(
+            ToolCall(id="t1", name="run_tests", input={}),
+            is_error=False,
+            test_scope="impacted",
+        )
+        assert mgr.state.partial_tests_only_after_last_mutation is True
+
+        checks = [ValidationCheck(name="Tests", passed=True, output="ok", is_critical=True)]
+        ok_partial, errs_partial, reason = CompletionEvaluator.evaluate(
+            mgr.state, cfg, lambda r: [], validation_checks=checks
+        )
+        assert not ok_partial
+        assert reason == TerminationReason.VERIFICATION_FAILED
+        assert any("complete test suite" in e for e in errs_partial)
+
+        # Running full suite clears the partial-only guard
+        mgr.loop_detector.record_outcome(
+            ToolCall(id="t2", name="run_tests", input={"scope": "full"}),
+            is_error=False,
+            test_scope="full",
+        )
+        assert mgr.state.partial_tests_only_after_last_mutation is False
+        ok_full, errs_full, _ = CompletionEvaluator.evaluate(
+            mgr.state, cfg, lambda r: [], validation_checks=checks
+        )
+        assert ok_full and not errs_full

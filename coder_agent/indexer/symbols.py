@@ -8,6 +8,47 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 
+_NOISE_IDENTIFIERS = {
+    "self",
+    "cls",
+    "None",
+    "True",
+    "False",
+    "str",
+    "int",
+    "float",
+    "bool",
+    "list",
+    "dict",
+    "set",
+    "tuple",
+    "bytes",
+    "object",
+    "Exception",
+    "ValueError",
+    "TypeError",
+    "KeyError",
+    "RuntimeError",
+    "len",
+    "range",
+    "enumerate",
+    "zip",
+    "isinstance",
+    "hasattr",
+    "getattr",
+    "setattr",
+    "print",
+    "super",
+    "any",
+    "all",
+    "min",
+    "max",
+    "sum",
+    "sorted",
+    "next",
+}
+
+
 @dataclass
 class Symbol:
     """Represents a code symbol (class, function, method, interface)."""
@@ -27,12 +68,22 @@ class FileSymbols:
     language: str
     imports: list[str] = field(default_factory=list)
     symbols: list[Symbol] = field(default_factory=list)
+    relative_imports: list[tuple[int, str, list[str]]] = field(default_factory=list)
+    references: list[str] = field(default_factory=list)
 
 
 def _extract_python_symbols(content: str, rel_path: str) -> FileSymbols:
     """Extract symbols from Python files using standard library ast."""
     symbols: list[Symbol] = []
     imports: list[str] = []
+    relative_imports: list[tuple[int, str, list[str]]] = []
+    ref_seen: set[str] = set()
+    references: list[str] = []
+
+    def _add_ref(ident: str) -> None:
+        if ident and ident not in _NOISE_IDENTIFIERS and ident not in ref_seen:
+            ref_seen.add(ident)
+            references.append(ident)
 
     try:
         tree = ast.parse(content)
@@ -43,9 +94,24 @@ def _extract_python_symbols(content: str, rel_path: str) -> FileSymbols:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 imports.append(alias.name)
+                relative_imports.append((0, alias.name, []))
+                _add_ref(alias.asname or alias.name.split(".")[-1])
         elif isinstance(node, ast.ImportFrom):
-            if node.module:
-                imports.append(node.module)
+            mod = node.module or ""
+            names = [alias.name for alias in node.names if alias.name != "*"]
+            if mod:
+                imports.append(mod)
+            relative_imports.append((int(node.level or 0), mod, names))
+            for alias in node.names:
+                if alias.name != "*":
+                    _add_ref(alias.asname or alias.name)
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name):
+                _add_ref(node.func.id)
+            elif isinstance(node.func, ast.Attribute):
+                _add_ref(node.func.attr)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            _add_ref(node.id)
 
     for item in tree.body:
         if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -86,7 +152,14 @@ def _extract_python_symbols(content: str, rel_path: str) -> FileSymbols:
                         )
                     )
 
-    return FileSymbols(path=rel_path, language="python", imports=imports, symbols=symbols)
+    return FileSymbols(
+        path=rel_path,
+        language="python",
+        imports=imports,
+        symbols=symbols,
+        relative_imports=relative_imports,
+        references=references,
+    )
 
 
 def _extract_regex_symbols(content: str, rel_path: str, language: str) -> FileSymbols:
@@ -148,7 +221,22 @@ def _extract_regex_symbols(content: str, rel_path: str, language: str) -> FileSy
             if m_type:
                 symbols.append(Symbol(name=m_type.group(1), kind="struct", line=idx))
 
-    return FileSymbols(path=rel_path, language=language, imports=imports, symbols=symbols)
+    # Extract referenced call identifiers (function calls and named imports)
+    ref_seen: set[str] = set()
+    references: list[str] = []
+    for m_ref in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]{2,})\s*\(", content):
+        ident = m_ref.group(1)
+        if ident not in ("if", "for", "while", "switch", "catch", "function", "return", "typeof") and ident not in ref_seen:
+            ref_seen.add(ident)
+            references.append(ident)
+
+    return FileSymbols(
+        path=rel_path,
+        language=language,
+        imports=imports,
+        symbols=symbols,
+        references=references,
+    )
 
 
 def extract_symbols_from_file(file_path: Path, root_dir: Path) -> FileSymbols:

@@ -13,6 +13,7 @@ from coder_agent.storage.models import (
     CheckpointRecord,
     ExecutionRunRecord,
     ExecutionTransitionRecord,
+    FileIndexRecord,
     MessageRecord,
     ProjectMemoryRecord,
     SessionRecord,
@@ -141,6 +142,19 @@ class SessionStore:
 
                 CREATE INDEX IF NOT EXISTS idx_execution_transitions_run_seq
                     ON execution_transitions(run_id, seq ASC);
+
+                CREATE TABLE IF NOT EXISTS file_index (
+                    rel_path TEXT PRIMARY KEY,
+                    mtime_ns INTEGER NOT NULL,
+                    size_bytes INTEGER NOT NULL,
+                    content_sha256 TEXT NOT NULL,
+                    language TEXT NOT NULL,
+                    imports_json TEXT NOT NULL,
+                    relative_imports_json TEXT NOT NULL,
+                    symbols_json TEXT NOT NULL,
+                    references_json TEXT NOT NULL,
+                    updated_at REAL NOT NULL
+                );
                 """
             )
             conn.commit()
@@ -286,6 +300,14 @@ class SessionStore:
             cursor = conn.execute("SELECT value FROM project_memory WHERE key = ?", (key,))
             row = cursor.fetchone()
             return row["value"] if row else None
+
+    def get_all_memory(self) -> dict[str, str]:
+        """Retrieve all persisted project memory key-value pairs."""
+        with self._get_connection() as conn:
+            cursor = conn.execute(
+                "SELECT key, value FROM project_memory ORDER BY updated_at DESC, key ASC"
+            )
+            return {row["key"]: row["value"] for row in cursor.fetchall()}
 
     def get_session_record(self, session_id: str) -> SessionRecord | None:
         """Retrieve structured SessionRecord for a session ID."""
@@ -572,3 +594,84 @@ class SessionStore:
                 )
             row = cursor.fetchone()
             return self._row_to_execution_run(row) if row else None
+
+    # --- Incremental File Index Persistence ---
+
+    def load_file_index(self) -> dict[str, FileIndexRecord]:
+        """Load all incrementally indexed files keyed by normalized relative path."""
+        out: dict[str, FileIndexRecord] = {}
+        with self._get_connection() as conn:
+            cursor = conn.execute("SELECT * FROM file_index")
+            for row in cursor.fetchall():
+                try:
+                    imports = json.loads(row["imports_json"] or "[]")
+                    relative_imports = json.loads(row["relative_imports_json"] or "[]")
+                    symbols = json.loads(row["symbols_json"] or "[]")
+                    references = json.loads(row["references_json"] or "[]")
+                except json.JSONDecodeError:
+                    imports, relative_imports, symbols, references = [], [], [], []
+                out[row["rel_path"]] = FileIndexRecord(
+                    rel_path=row["rel_path"],
+                    mtime_ns=int(row["mtime_ns"]),
+                    size_bytes=int(row["size_bytes"]),
+                    content_sha256=row["content_sha256"],
+                    language=row["language"],
+                    imports=imports,
+                    relative_imports=relative_imports,
+                    symbols=symbols,
+                    references=references,
+                    updated_at=float(row["updated_at"]),
+                )
+        return out
+
+    def upsert_file_index_batch(self, records: list[FileIndexRecord]) -> None:
+        """Insert or update incremental file index records atomically."""
+        if not records:
+            return
+        with self._get_connection() as conn:
+            conn.executemany(
+                """
+                INSERT INTO file_index (
+                    rel_path, mtime_ns, size_bytes, content_sha256, language,
+                    imports_json, relative_imports_json, symbols_json, references_json, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(rel_path) DO UPDATE SET
+                    mtime_ns=excluded.mtime_ns,
+                    size_bytes=excluded.size_bytes,
+                    content_sha256=excluded.content_sha256,
+                    language=excluded.language,
+                    imports_json=excluded.imports_json,
+                    relative_imports_json=excluded.relative_imports_json,
+                    symbols_json=excluded.symbols_json,
+                    references_json=excluded.references_json,
+                    updated_at=excluded.updated_at
+                """,
+                [
+                    (
+                        r.rel_path,
+                        r.mtime_ns,
+                        r.size_bytes,
+                        r.content_sha256,
+                        r.language,
+                        json.dumps(r.imports),
+                        json.dumps(r.relative_imports),
+                        json.dumps(r.symbols),
+                        json.dumps(r.references),
+                        r.updated_at,
+                    )
+                    for r in records
+                ],
+            )
+            conn.commit()
+
+    def delete_file_index_paths(self, rel_paths: list[str]) -> None:
+        """Delete removed files from the incremental index."""
+        if not rel_paths:
+            return
+        with self._get_connection() as conn:
+            conn.executemany(
+                "DELETE FROM file_index WHERE rel_path = ?",
+                [(p,) for p in rel_paths],
+            )
+            conn.commit()

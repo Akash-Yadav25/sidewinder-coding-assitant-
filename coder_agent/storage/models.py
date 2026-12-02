@@ -107,3 +107,19 @@ class ExecutionTransitionRecord:
     detail: str = ""
     id: int | None = None
     created_at: float = field(default_factory=time.time)
+
+
+@dataclass
+class FileIndexRecord:
+    """Incremental cached AST/symbol index entry for a tracked workspace file."""
+
+    rel_path: str
+    mtime_ns: int
+    size_bytes: int
+    content_sha256: str
+    language: str
+    imports: list[str] = field(default_factory=list)
+    relative_imports: list[list[Any]] = field(default_factory=list)
+    symbols: list[dict[str, Any]] = field(default_factory=list)
+    references: list[str] = field(default_factory=list)
+    updated_at: float = field(default_factory=time.time)

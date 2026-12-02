@@ -8,6 +8,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from coder_agent.providers.registry import (
+    DEFAULT_MODELS,
+    DEFAULT_PROVIDER,
+    PROVIDER_MODEL_ENV_VARS,
+)
+
 DEFAULT_EXCLUDES = [
     "node_modules",
     ".git",
@@ -24,21 +30,15 @@ DEFAULT_EXCLUDES = [
     ".DS_Store",
 ]
 
-DEFAULT_MODELS = {
-    "anthropic": "claude-sonnet-4-20250514",
-    "bedrock": "anthropic.claude-sonnet-4-20250514-v1:0",
-    "azure": "gpt-4o",
-    "ollama": "qwen3",
-}
-
 
 @dataclass
 class Config:
     """Resolved configuration parameters."""
 
     # Active provider & model
-    provider: str = "anthropic"
+    provider: str = DEFAULT_PROVIDER
     model: str = ""
+    provider_source: str = "default"  # "cli" | "env" | "config_file" | "default"
 
     # Provider specific credentials & settings
     anthropic_api_key: str = ""
@@ -134,20 +134,29 @@ def load_config(cli_args: dict[str, Any] | None = None) -> Config:
             except Exception:
                 pass
 
-    # 3. Resolve Provider
-    provider = (
-        cli_args.get("provider")
-        or os.environ.get("CODER_AGENT_PROVIDER")
-        or file_cfg.get("provider")
-        or "anthropic"
-    ).lower()
+    # 3. Resolve Provider (preserve AWS Bedrock as default)
+    if cli_args.get("provider"):
+        provider = str(cli_args["provider"]).lower()
+        provider_source = "cli"
+    elif os.environ.get("CODER_AGENT_PROVIDER"):
+        provider = os.environ["CODER_AGENT_PROVIDER"].lower()
+        provider_source = "env"
+    elif file_cfg.get("provider"):
+        provider = str(file_cfg["provider"]).lower()
+        provider_source = "config_file"
+    else:
+        provider = DEFAULT_PROVIDER
+        provider_source = "default"
 
     # 4. Resolve Model
+    provider_env_model_key = PROVIDER_MODEL_ENV_VARS.get(provider, "")
+    provider_env_model = os.environ.get(provider_env_model_key) if provider_env_model_key else None
     model = (
         cli_args.get("model")
         or os.environ.get("CODER_AGENT_MODEL")
+        or provider_env_model
         or file_cfg.get("model")
-        or DEFAULT_MODELS.get(provider, "claude-sonnet-4-20250514")
+        or DEFAULT_MODELS.get(provider, DEFAULT_MODELS[DEFAULT_PROVIDER])
     )
 
     # 5. Approval mode
@@ -336,6 +345,7 @@ def load_config(cli_args: dict[str, Any] | None = None) -> Config:
     return Config(
         provider=provider,
         model=model,
+        provider_source=provider_source,
         anthropic_api_key=anthropic_api_key,
         aws_region=aws_region,
         aws_access_key_id=aws_access_key_id,

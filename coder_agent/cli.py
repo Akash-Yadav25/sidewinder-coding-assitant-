@@ -12,6 +12,7 @@ from coder_agent.context import ContextBuilder
 from coder_agent.interactive import start_interactive
 from coder_agent.logger import setup_logger
 from coder_agent.providers import create_provider
+from coder_agent.providers.registry import DEFAULT_REGISTRY
 from coder_agent.safety import SafetyGuard
 from coder_agent.storage.db import SessionStore
 from coder_agent.tools import ToolRegistry
@@ -55,7 +56,7 @@ Examples:
         "-p",
         "--provider",
         choices=["anthropic", "bedrock", "azure", "ollama"],
-        help="LLM provider: anthropic (default), bedrock, azure, or ollama",
+        help="LLM provider: bedrock (default), anthropic, azure, or ollama",
     )
     parser.add_argument(
         "-m",
@@ -145,6 +146,17 @@ def main(argv: list[str] | None = None) -> int:
     # Load configuration
     config = load_config(vars(args))
     logger = setup_logger(config.log_level)
+
+    # Validate active/default provider credentials explicitly upfront
+    cred_status = DEFAULT_REGISTRY.validate_provider_credentials(config.provider, config)
+    if not cred_status.available:
+        is_default = getattr(config, "provider_source", "default") == "default"
+        ui.error(
+            DEFAULT_REGISTRY.format_missing_credentials_error(
+                cred_status, config=config, is_default_provider=is_default
+            )
+        )
+        return 1
 
     # Initialize Provider
     try:

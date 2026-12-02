@@ -100,13 +100,21 @@ TOOL_DEFINITIONS: list[ToolDefinition] = [
     ),
     ToolDefinition(
         name="search_code",
-        description="Search for regex or text patterns across files in the project directory, skipping binary and ignored files.",
+        description=(
+            "Search repository code by regex pattern (default), ranked AST+BM25+graph hybrid search ('hybrid'), "
+            "or AST symbol lookup ('symbol')."
+        ),
         parameters={
             "type": "object",
             "properties": {
                 "pattern": {
                     "type": "string",
-                    "description": "Regular expression pattern or substring to search for",
+                    "description": "Regular expression pattern (in regex mode) or identifier/natural query (in hybrid/symbol mode)",
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["regex", "hybrid", "symbol"],
+                    "description": "Search mode: 'regex' (default), 'hybrid' (AST + identifier BM25 + dependency rank), or 'symbol' (AST definitions)",
                 },
                 "path": {
                     "type": "string",
@@ -157,7 +165,10 @@ TOOL_DEFINITIONS: list[ToolDefinition] = [
     ),
     ToolDefinition(
         name="run_tests",
-        description="Run targeted tests or full test suite with automatic framework detection and structured error diagnostics.",
+        description=(
+            "Run targeted tests, confidence-gated impacted tests (during ACT), or the complete test suite "
+            "with automatic framework detection and structured error diagnostics."
+        ),
         parameters={
             "type": "object",
             "properties": {
@@ -166,9 +177,42 @@ TOOL_DEFINITIONS: list[ToolDefinition] = [
                     "items": {"type": "string"},
                     "description": "Optional list of test files or test node names to run specifically (e.g. ['tests/test_auth.py'])",
                 },
+                "scope": {
+                    "type": "string",
+                    "enum": ["auto", "impacted", "full"],
+                    "description": (
+                        "Execution scope: 'auto' uses impacted tests during ACT when confident (with automatic full-suite fallback) "
+                        "and enforces the full suite in VALIDATE; 'full' forces the complete test suite."
+                    ),
+                },
                 "timeout": {
                     "type": "integer",
                     "description": "Timeout in seconds (default: 90)",
+                },
+            },
+        },
+    ),
+    ToolDefinition(
+        name="inspect_dependencies",
+        description=(
+            "Read-only structural analysis tool: inspect resolved module imports, direct/transitive dependents "
+            "(blast radius), and confidence-scored impacted test files for one or more workspace files."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Single relative file path to analyze",
+                },
+                "paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "List of relative file paths to analyze together",
+                },
+                "depth": {
+                    "type": "integer",
+                    "description": "Maximum reverse-dependency traversal depth (1-5, default: 2)",
                 },
             },
         },

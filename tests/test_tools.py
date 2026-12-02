@@ -138,6 +138,35 @@ class TestSearchCode:
         assert result.is_error
         assert "Invalid regular expression" in result.content
 
+    def test_search_hybrid_and_symbol_modes(self, tool_registry: ToolRegistry):
+        hybrid_call = ToolCall(
+            id="4",
+            name="search_code",
+            input={"pattern": "divide", "mode": "hybrid"},
+        )
+        hybrid_res = tool_registry.execute(hybrid_call)
+        assert not hybrid_res.is_error
+        assert "ranked hybrid match" in hybrid_res.content
+        assert "main.py:4:" in hybrid_res.content
+
+        sym_call = ToolCall(
+            id="5",
+            name="search_code",
+            input={"pattern": "test_add", "mode": "symbol"},
+        )
+        sym_res = tool_registry.execute(sym_call)
+        assert not sym_res.is_error
+        assert "test_main.py:3:" in sym_res.content
+
+        dep_call = ToolCall(
+            id="6",
+            name="inspect_dependencies",
+            input={"path": "main.py"},
+        )
+        dep_res = tool_registry.execute(dep_call)
+        assert not dep_res.is_error
+        assert "test_main.py" in dep_res.content
+
 
 class TestRunCommand:
     def test_run_successful_command(self, tool_registry: ToolRegistry):

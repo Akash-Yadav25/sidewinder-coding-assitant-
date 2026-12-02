@@ -88,7 +88,13 @@ _STALE_IN_FLIGHT_STATUSES = {
 
 _MUTATING_TOOLS = {"write_file", "edit_file", "delete_file"}
 _VERIFICATION_TOOLS = {"run_tests", "verify_output", "run_linter"}
-_READ_ONLY_TOOLS = {"read_file", "list_directory", "search_code", "git_diff"}
+_READ_ONLY_TOOLS = {
+    "read_file",
+    "list_directory",
+    "search_code",
+    "git_diff",
+    "inspect_dependencies",
+}
 
 
 @dataclass
@@ -233,6 +239,7 @@ class ExecutionState:
     mutation_epoch: int = 0
     verified_after_last_mutation: bool = False
     latest_verification_passed: bool | None = None
+    partial_tests_only_after_last_mutation: bool = False
     tool_history_window: list[dict[str, Any]] = field(default_factory=list)
     warned_budgets: list[str] = field(default_factory=list)
 
@@ -284,6 +291,7 @@ class ExecutionState:
             "mutation_epoch": self.mutation_epoch,
             "verified_after_last_mutation": self.verified_after_last_mutation,
             "latest_verification_passed": self.latest_verification_passed,
+            "partial_tests_only_after_last_mutation": self.partial_tests_only_after_last_mutation,
             "tool_history_window": list(self.tool_history_window[-40:]),
             "warned_budgets": list(self.warned_budgets),
             "message_watermark_id": self.message_watermark_id,
@@ -338,6 +346,9 @@ class ExecutionState:
             mutation_epoch=int(data.get("mutation_epoch", 0)),
             verified_after_last_mutation=bool(data.get("verified_after_last_mutation", False)),
             latest_verification_passed=data.get("latest_verification_passed"),
+            partial_tests_only_after_last_mutation=bool(
+                data.get("partial_tests_only_after_last_mutation", False)
+            ),
             tool_history_window=list(data.get("tool_history_window", [])),
             warned_budgets=list(data.get("warned_budgets", [])),
             message_watermark_id=data.get("message_watermark_id"),
@@ -583,7 +594,13 @@ class LoopDetector:
 
         return ("ok", None)
 
-    def record_outcome(self, tool_call: ToolCall, is_error: bool) -> None:
+    def record_outcome(
+        self,
+        tool_call: ToolCall,
+        is_error: bool,
+        *,
+        test_scope: str | None = None,
+    ) -> None:
         """Record tool invocation and advance mutation_epoch on successful workspace edits."""
         fp = self.fingerprint(tool_call)
         self.state.tool_history_window.append(
@@ -602,9 +619,15 @@ class LoopDetector:
             self.state.mutation_epoch += 1
             self.state.verified_after_last_mutation = False
             self.state.latest_verification_passed = None
+            self.state.partial_tests_only_after_last_mutation = False
         elif tool_call.name in _VERIFICATION_TOOLS:
             self.state.verified_after_last_mutation = True
             self.state.latest_verification_passed = not is_error
+            if tool_call.name == "run_tests" and not is_error and test_scope is not None:
+                if test_scope == "full":
+                    self.state.partial_tests_only_after_last_mutation = False
+                elif test_scope in ("impacted", "targeted"):
+                    self.state.partial_tests_only_after_last_mutation = True
 
 
 class ToolPhasePolicy:
@@ -679,6 +702,12 @@ class CompletionEvaluator:
 
         # 4. Critical validation checks (in PAV VALIDATE phase)
         if validation_checks is not None:
+            if has_mutations and state.partial_tests_only_after_last_mutation:
+                errors.append(
+                    "PAV VALIDATE requires running the complete test suite after code edits; "
+                    "only impacted/targeted subset tests passed after the last edit. "
+                    "Run run_tests without subset targets."
+                )
             critical = [c for c in validation_checks if c.is_critical]
             failed_checks = [c for c in critical if not c.passed]
             if not critical or failed_checks:

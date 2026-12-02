@@ -8,12 +8,13 @@ from openai import OpenAI
 
 from coder_agent.config import Config
 from coder_agent.providers.azure_openai_provider import AzureOpenAIProvider
+from coder_agent.providers.resilience import RetryConfig
 
 
 class OllamaProvider(AzureOpenAIProvider):
     """Local LLM provider using Ollama, LM Studio, vLLM, or LocalAI via OpenAI compatibility."""
 
-    def __init__(self, config: Config):
+    def __init__(self, config: Config, retry_config: RetryConfig | None = None):
         base_url = (
             config.ollama_base_url
             or os.environ.get("OLLAMA_BASE_URL")
@@ -27,6 +28,7 @@ class OllamaProvider(AzureOpenAIProvider):
         )
         self.model = config.model or "qwen3"
         self.max_tokens = config.max_tokens
+        self.retry_config = retry_config or RetryConfig()
 
     @property
     def name(self) -> str:

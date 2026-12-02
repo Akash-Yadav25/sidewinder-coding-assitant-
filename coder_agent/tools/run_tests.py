@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from coder_agent.indexer.impact import TestImpactAnalyzer
 from coder_agent.types import ToolResult
 
 if TYPE_CHECKING:
@@ -99,16 +100,57 @@ def execute(
     safety: SafetyGuard,
     ui: UI,
     config: Config,
+    runtime_context: dict[str, Any] | None = None,
 ) -> ToolResult:
-    """Execute targeted test suite and return structured failure diagnostics."""
+    """Execute targeted, impact-selected, or full test suite with safeguarded fallbacks."""
+    ctx = runtime_context or {}
+    phase = str(ctx.get("phase", "")).upper()
+    changed_files: list[str] = list(ctx.get("changed_files") or input_args.get("changed_files") or [])
+    requested_scope = str(input_args.get("scope", "auto")).lower()
+
     targets_arg = input_args.get("targets")
     targets: list[str] = []
     if isinstance(targets_arg, list):
-        targets = [str(t) for t in targets_arg]
+        targets = [str(t) for t in targets_arg if t]
     elif isinstance(targets_arg, str) and targets_arg.strip():
         targets = targets_arg.strip().split()
 
     work_dir = Path(project_dir).resolve()
+    notes: list[str] = []
+    executed_scope = "full"
+
+    # Safeguard 1: PAV VALIDATE must always execute the complete test suite
+    if phase == "VALIDATE":
+        if targets or requested_scope == "impacted":
+            notes.append("[VALIDATE Safeguard] Overriding subset targets; running complete test suite.")
+        targets = []
+        executed_scope = "full"
+    elif requested_scope == "full":
+        targets = []
+        executed_scope = "full"
+    elif targets:
+        executed_scope = "targeted"
+    elif (phase == "ACT" or requested_scope == "impacted") and changed_files:
+        # Select confidence-gated impacted tests for fast inner-loop feedback
+        analyzer = TestImpactAnalyzer(
+            project_dir=work_dir,
+            exclude_patterns=getattr(config, "exclude_patterns", []),
+            storage=ctx.get("storage"),
+        )
+        impact = analyzer.analyze(changed_files)
+        if not impact.fallback_to_full_suite and impact.impacted_tests:
+            targets = impact.impacted_tests
+            executed_scope = "impacted"
+            notes.append(
+                f"[Impact Selection] Running {len(targets)} impacted test file(s) "
+                f"(confidence={impact.confidence}): {', '.join(targets)}"
+            )
+        else:
+            targets = []
+            executed_scope = "full"
+            notes.append(
+                f"[Impact Safeguard Fallback] {impact.fallback_reason or 'Running full test suite.'}"
+            )
 
     # Validate targets to prevent path traversal
     for target in targets:
@@ -149,10 +191,13 @@ def execute(
         )
 
         formatted = _format_diagnostics(proc.stdout or "", proc.stderr or "", proc.returncode)
+        if notes:
+            formatted = "\n".join(notes) + "\n" + formatted
         return ToolResult(
             tool_use_id="",
             content=formatted,
             is_error=(proc.returncode != 0),
+            metadata={"scope": executed_scope, "targets": list(targets), "phase": phase},
         )
 
     except subprocess.TimeoutExpired:

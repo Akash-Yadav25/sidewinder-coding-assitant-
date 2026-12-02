@@ -98,7 +98,11 @@ def test_command_cost(capsys):
 def test_command_model(capsys):
     agent = MagicMock()
     ui = UI(use_colors=False)
-    cfg = Config(provider="anthropic", model="claude-3-5-sonnet-20241022")
+    cfg = Config(
+        provider="anthropic",
+        model="claude-3-5-sonnet-20241022",
+        anthropic_api_key="sk-test-valid",
+    )
     handler = SlashCommandHandler(agent, ui, cfg)
 
     # Inspect current model
@@ -107,10 +111,85 @@ def test_command_model(capsys):
     captured = capsys.readouterr()
     assert "Active Model Settings" in captured.out
 
-    # Switch model
+    # Switch model cleanly with valid credentials
     res_switch = handler.handle("/model claude-3-5-haiku-20241022", TokenUsage(), None)
     assert res_switch.handled
     assert cfg.model == "claude-3-5-haiku-20241022"
+
+
+def test_command_model_credential_filter_and_context_index(
+    tmp_path: Path, capsys, monkeypatch
+):
+    from coder_agent.storage.db import SessionStore
+
+    for key in (
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "AWS_PROFILE",
+        "AWS_DEFAULT_PROFILE",
+        "AWS_BEARER_TOKEN_BEDROCK",
+        "AWS_WEB_IDENTITY_TOKEN_FILE",
+        "ANTHROPIC_API_KEY",
+        "AZURE_OPENAI_ENDPOINT",
+        "AZURE_OPENAI_API_KEY",
+        "OLLAMA_BASE_URL",
+        "OLLAMA_API_KEY",
+        "CODER_AGENT_OLLAMA_MODEL",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(
+        "coder_agent.providers.registry._has_boto3_credentials", lambda region: False
+    )
+    monkeypatch.setenv("AZURE_OPENAI_ENDPOINT", "https://demo.openai.azure.com")
+    monkeypatch.setenv("AZURE_OPENAI_API_KEY", "az-key")
+
+    (tmp_path / "mod.py").write_text("def compute(): return 1\n", encoding="utf-8")
+    (tmp_path / "test_mod.py").write_text(
+        "from mod import compute\ndef test_c(): assert compute() == 1\n", encoding="utf-8"
+    )
+    store = SessionStore(tmp_path)
+    store.set_memory("verified_test_command", "pytest -q")
+
+    agent = MagicMock()
+    agent.storage = store
+    agent.messages = []
+    ui = UI(use_colors=False)
+    cfg = Config(project_dir=str(tmp_path), provider="bedrock", model="anthropic.claude-sonnet-4-20250514-v1:0")
+    handler = SlashCommandHandler(agent, ui, cfg)
+
+    # /model shows Bedrock missing credentials explicitly & filters suggestions to azure
+    res_list = handler.handle("/model", TokenUsage(), None)
+    assert res_list.handled
+    out_list = capsys.readouterr().out
+    assert "[missing credentials]" in out_list
+    assert "Default provider 'bedrock' is missing required credentials" in out_list
+    assert "azure     :" in out_list or "azure " in out_list
+    assert "anthropic :" not in out_list
+
+    # Attempting to switch to unconfigured provider preserves current config state
+    res_bad = handler.handle("/model anthropic:claude-sonnet-4-20250514", TokenUsage(), None)
+    assert res_bad.handled
+    out_bad = capsys.readouterr().out
+    assert "missing required credentials" in out_bad
+    assert cfg.provider == "bedrock"
+
+    # Switching to configured azure provider succeeds
+    res_good = handler.handle("/model azure", TokenUsage(), None)
+    assert res_good.handled
+    assert cfg.provider == "azure"
+    assert cfg.model == "gpt-4o"
+
+    # /context & /index output diagnostics cleanly
+    assert handler.handle("/context", TokenUsage(), None).handled
+    ctx_out = capsys.readouterr().out
+    assert "Repository Context & Budget Status:" in ctx_out
+    assert "pytest -q" in ctx_out
+
+    assert handler.handle("/index", TokenUsage(), None).handled
+    idx_out = capsys.readouterr().out
+    assert "Incremental Repository Index Status:" in idx_out
+    assert "Discovered Tests  : 1" in idx_out
 
 
 def test_command_history(capsys):

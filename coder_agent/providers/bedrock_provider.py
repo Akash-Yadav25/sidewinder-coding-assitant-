@@ -7,9 +7,11 @@ from typing import Any, Generator
 
 import boto3
 from botocore.config import Config as BotoConfig
+from botocore.exceptions import NoCredentialsError, PartialCredentialsError
 
 from coder_agent.config import Config
 from coder_agent.providers.base import LLMProvider
+from coder_agent.providers.registry import DEFAULT_REGISTRY
 from coder_agent.providers.resilience import RetryConfig, execute_with_retry, stream_with_retry
 from coder_agent.safety_secrets import redact_secrets
 from coder_agent.types import Message, TokenUsage, ToolCall, ToolDefinition
@@ -35,9 +37,19 @@ class BedrockProvider(LLMProvider):
             boto_kwargs["aws_session_token"] = config.aws_session_token
 
         self.client = boto3.client(**boto_kwargs)
+        self._config = config
         self.model = config.model or "anthropic.claude-sonnet-4-20250514-v1:0"
         self.max_tokens = config.max_tokens
         self.retry_config = retry_config or RetryConfig()
+
+    def _raise_missing_credentials(self, exc: Exception) -> None:
+        """Raise clear actionable error explaining missing Bedrock credentials."""
+        status = DEFAULT_REGISTRY.validate_provider_credentials("bedrock", self._config)
+        is_default = getattr(self._config, "provider_source", "default") == "default"
+        msg = DEFAULT_REGISTRY.format_missing_credentials_error(
+            status, config=self._config, is_default_provider=is_default
+        )
+        raise RuntimeError(msg) from exc
 
     @property
     def name(self) -> str:
@@ -146,7 +158,10 @@ class BedrockProvider(LLMProvider):
             if tools:
                 kwargs["toolConfig"] = self._format_tools(tools)
 
-            response = self.client.converse(**kwargs)
+            try:
+                response = self.client.converse(**kwargs)
+            except (NoCredentialsError, PartialCredentialsError) as exc:
+                self._raise_missing_credentials(exc)
             return self._parse_response(response)
 
         return execute_with_retry(_call, self.retry_config)
@@ -168,7 +183,10 @@ class BedrockProvider(LLMProvider):
             if tools:
                 kwargs["toolConfig"] = self._format_tools(tools)
 
-            response = self.client.converse_stream(**kwargs)
+            try:
+                response = self.client.converse_stream(**kwargs)
+            except (NoCredentialsError, PartialCredentialsError) as exc:
+                self._raise_missing_credentials(exc)
             stream = response.get("stream")
 
             text_parts: list[str] = []

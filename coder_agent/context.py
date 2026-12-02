@@ -1,20 +1,24 @@
-"""Project context analyzer and structure builder for the LLM system prompt."""
+"""Task-aware project context analyzer, RepoMap orchestrator, and memory/skill aggregator."""
 
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from coder_agent.indexer.repomap import RepoMap
+from coder_agent.providers.registry import DEFAULT_REGISTRY
+from coder_agent.skills import SkillLoader
 from coder_agent.tools.list_directory import _is_excluded
 
 if TYPE_CHECKING:
     from coder_agent.config import Config
+    from coder_agent.storage.db import SessionStore
 
 
 class ContextBuilder:
-    """Builds an informative project overview to bootstrap agent understanding."""
+    """Builds a task-prioritized project overview for the LLM system prompt."""
 
     def __init__(self, config: Config):
         self.config = config
@@ -36,12 +40,15 @@ class ContextBuilder:
             types.append("C/C++ or Make")
         return types or ["General Codebase"]
 
-    def build_tree(self, root: Path, max_depth: int = 3) -> str:
-        """Render a clean, depth-limited ASCII tree."""
+    def build_tree(self, root: Path, max_depth: int = 3, max_entries: int | None = None) -> str:
+        """Render a clean, depth- and entry-limited ASCII tree."""
         lines: list[str] = [f"{root.name}/"]
+        emitted = 0
+        truncated = False
 
         def _traverse(curr: Path, prefix: str, depth: int) -> None:
-            if depth > max_depth:
+            nonlocal emitted, truncated
+            if depth > max_depth or truncated:
                 return
 
             try:
@@ -56,10 +63,16 @@ class ContextBuilder:
             ]
 
             for idx, entry in enumerate(valid):
+                if max_entries is not None and emitted >= max_entries:
+                    truncated = True
+                    lines.append(f"{prefix}└── ... [tree capped at max_context_files={max_entries}]")
+                    return
+
                 is_last = idx == len(valid) - 1
                 connector = "└── " if is_last else "├── "
                 sub_prefix = "    " if is_last else "│   "
 
+                emitted += 1
                 if entry.is_dir():
                     lines.append(f"{prefix}{connector}{entry.name}/")
                     _traverse(entry, prefix + sub_prefix, depth + 1)
@@ -73,7 +86,6 @@ class ContextBuilder:
         """Extract summaries of essential configuration files."""
         summaries: list[str] = []
 
-        # package.json
         pkg_json = root / "package.json"
         if pkg_json.is_file():
             try:
@@ -92,7 +104,6 @@ class ContextBuilder:
             except Exception:
                 pass
 
-        # pyproject.toml
         pyproject = root / "pyproject.toml"
         if pyproject.is_file():
             try:
@@ -102,7 +113,6 @@ class ContextBuilder:
             except Exception:
                 pass
 
-        # pytest / test commands hint
         test_hints = []
         if (root / "pytest.ini").is_file() or (root / "tests").is_dir() or any(root.glob("test_*.py")):
             test_hints.append("Python tests detected: use `pytest` or `python -m unittest` to run tests.")
@@ -116,11 +126,57 @@ class ContextBuilder:
 
         return "\n\n".join(summaries)
 
-    def build(self, project_dir: str) -> str:
-        """Generate the complete project context string."""
+    def _compute_repomap_budget(self, context_budget_tokens: int | None) -> int:
+        if context_budget_tokens is not None:
+            return max(600, min(3500, int(context_budget_tokens)))
+        cap = DEFAULT_REGISTRY.get_model(
+            getattr(self.config, "provider", "bedrock"),
+            getattr(self.config, "model", ""),
+        )
+        if cap.context_window <= 16_384:
+            return 800
+        if cap.context_window >= 128_000:
+            return 2400
+        return 1500
+
+    @staticmethod
+    def _dirty_git_files(root: Path) -> list[str]:
+        """Collect uncommitted workspace files as soft focus hints."""
+        if not (root / ".git").exists():
+            return []
+        try:
+            proc = subprocess.run(
+                ["git", "status", "--porcelain"],
+                cwd=str(root),
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            if proc.returncode != 0:
+                return []
+            files: list[str] = []
+            for line in proc.stdout.splitlines():
+                if len(line) > 3:
+                    candidate = line[3:].strip().split(" -> ")[-1].strip()
+                    if candidate:
+                        files.append(candidate)
+            return files[:20]
+        except Exception:
+            return []
+
+    def build(
+        self,
+        project_dir: str,
+        requirement: str = "",
+        focus_files: list[str] | None = None,
+        context_budget_tokens: int | None = None,
+        storage: SessionStore | None = None,
+    ) -> str:
+        """Generate the task-prioritized project context string."""
         root = Path(project_dir).resolve()
         project_types = self.detect_project_type(root)
-        tree = self.build_tree(root, max_depth=3)
+        max_ctx_files = max(20, int(getattr(self.config, "max_context_files", 50) or 50))
+        tree = self.build_tree(root, max_depth=3, max_entries=max_ctx_files * 3)
         configs = self.extract_key_configs(root)
 
         parts = [
@@ -133,9 +189,48 @@ class ContextBuilder:
             parts.append("## Project Configurations & Testing Instructions:")
             parts.append(configs)
 
-        # Generate token-budgeted architectural RepoMap
+        # Workspace rules (SIDEWINDER.md / .coder-agent/rules) and lazy skills
         try:
-            repo_map = RepoMap(root, self.config.exclude_patterns, max_tokens=1500).build_map()
+            skill_ctx = SkillLoader(root).render_context(requirement=requirement)
+            if skill_ctx:
+                parts.append(skill_ctx)
+        except Exception:
+            pass
+
+        # Persisted project memory (only read when storage passed or already present)
+        active_storage = storage
+        if active_storage is None and (root / ".coder-agent" / "sessions.db").is_file():
+            try:
+                from coder_agent.storage.db import SessionStore
+
+                active_storage = SessionStore(root)
+            except Exception:
+                active_storage = None
+
+        if active_storage is not None and hasattr(active_storage, "get_all_memory"):
+            try:
+                mem = active_storage.get_all_memory()
+                if mem:
+                    mem_lines = ["## Project Memory (Verified Conventions):"]
+                    for k, v in list(mem.items())[:10]:
+                        mem_lines.append(f"- `{k}`: {v}")
+                    parts.append("\n".join(mem_lines))
+            except Exception:
+                pass
+
+        # Task-seeded Personalized PageRank RepoMap with incremental caching
+        try:
+            effective_focus = list(focus_files or [])
+            for dirty in self._dirty_git_files(root):
+                if dirty not in effective_focus:
+                    effective_focus.append(dirty)
+            map_budget = self._compute_repomap_budget(context_budget_tokens)
+            repo_map = RepoMap(
+                root,
+                self.config.exclude_patterns,
+                max_tokens=map_budget,
+                storage=active_storage,
+            ).build_map(requirement=requirement, focus_files=effective_focus or None)
             if repo_map:
                 parts.append(repo_map)
         except Exception:

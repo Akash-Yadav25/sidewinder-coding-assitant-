@@ -122,6 +122,7 @@ class ToolResult:
     tool_use_id: str
     content: str
     is_error: bool = False
+    metadata: dict[str, Any] = field(default_factory=dict, compare=False)
 
 
 @dataclass

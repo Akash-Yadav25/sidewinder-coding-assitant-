@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import concurrent.futures
+import inspect
 import logging
 import re
 import signal
@@ -18,8 +19,18 @@ from coder_agent.execution_state import (
     ExecutionControl,
     ExecutionStateManager,
     StopDirective,
+    ToolPhasePolicy,
 )
 from coder_agent.git import GitManager
+from coder_agent.indexer.incremental import IncrementalIndexManager
+from coder_agent.prompts import (
+    ACT_INJECTION,
+    DIAGNOSE_INJECTION,
+    PLAN_INJECTION,
+    VALIDATE_INJECTION,
+    build_system_prompt,
+)
+from coder_agent.providers.registry import DEFAULT_REGISTRY
 from coder_agent.providers.resilience import RetryConfig, RetryInterruptedError
 from coder_agent.storage.db import SessionStore
 from coder_agent.types import (
@@ -43,107 +54,10 @@ if TYPE_CHECKING:
     from coder_agent.ui import UI
 
 
-_PLAN_INJECTION = """\
-╔══════════════════════════════════════════════════════╗
-║  PHASE: PLAN                                         ║
-╚══════════════════════════════════════════════════════╝
-
-- This phase is strictly read-only.
-- Identify all affected modules and trace their dependencies.
-- Inspect existing implementations and related tests.
-- Identify potential regressions and backward compatibility concerns.
-- Break complex requirements into independently verifiable steps.
-- Explicitly list assumptions and unresolved questions.
-- Do not implement anything.
-
-Before making any changes, analyze the task and produce a structured plan.
-Use read_file, list_directory, search_code freely to explore the codebase.
-Output your plan in this format:
-
-<plan>
-UNDERSTANDING: [what exactly is being asked]
-ROOT_CAUSE: [what is broken or missing and why]
-APPROACH: [high-level strategy]
-STEPS:
-  1. [specific action]
-  2. [specific action]
-VALIDATION_STRATEGY: [how you will verify BEHAVIORAL correctness, beyond just tests]
-RISK_AREAS: [what could go wrong]
-</plan>
-
-State your plan clearly before proceeding.
-"""
-
-_ACT_INJECTION = """\
-╔══════════════════════════════════════════════════════╗
-║  PHASE: ACT                                          ║
-╚══════════════════════════════════════════════════════╝
-
-- Follow the approved implementation plan.
-- Track completed and pending implementation steps.
-- Implement the complete requested functionality.
-- Reassess dependencies when new information is discovered.
-- Do not silently skip requirements.
-- Update the implementation plan when a significant change becomes necessary.
-- Run targeted sanity checks during development.
-
-Execute your plan. Make all necessary code changes using edit_file / write_file.
-You may run quick sanity checks (run_command, run_tests) during implementation
-if it helps you, but comprehensive validation will occur in the next phase.
-When done with all changes, summarize what was modified.
-"""
-
-_VALIDATE_INJECTION = """\
-╔══════════════════════════════════════════════════════╗
-║  PHASE: VALIDATE                                     ║
-╚══════════════════════════════════════════════════════╝
-
-- This phase is strictly read-only.
-- Execute verification commands; do not assume results.
-- Report actual tool execution results and exit codes.
-- Distinguish PASS, FAIL, and NOT RUN.
-- Verify all explicitly requested requirements.
-- Never claim success without supporting execution evidence.
-- Do not modify code to resolve failures.
-
-Thoroughly validate your changes. Do NOT modify any files in this phase.
-Run these checks in order and report each as PASS or FAIL:
-
-1. TESTS: run_tests or run_command -> all pass?
-2. STATIC ANALYSIS: run_linter (if applicable) -> any errors?
-3. BEHAVIORAL: use verify_output or run_command to run the program with real inputs.
-   Confirm the ACTUAL OUTPUT matches expected behavior.
-   Do NOT just rely on unit tests passing — verify behavioral correctness!
-4. REGRESSION: Ensure unrelated functionality is not broken.
-
-Format your validation report clearly:
-  [PASS] Tests: all passed
-  [FAIL] Behavioral: expected '42' but got 'None'
-  ...
-
-If all critical checks pass, conclude with "VALIDATION COMPLETE — ALL CHECKS PASSED".
-If any fail, conclude with "VALIDATION FAILED" and specify the exact failure details.
-"""
-
-_DIAGNOSE_INJECTION = """\
-╔══════════════════════════════════════════════════════╗
-║  PHASE: DIAGNOSE -> REPLAN                           ║
-╚══════════════════════════════════════════════════════╝
-
-- This phase is strictly read-only.
-- Analyze actual validation failures.
-- Distinguish implementation defects from pre-existing issues.
-- Identify root causes instead of treating symptoms.
-- Revise only the affected implementation steps.
-- Do not modify files; leave implementation to ACT.
-
-One or more validation checks FAILED. Do not give up — analyze and replan.
-
-1. DIAGNOSIS: What specifically went wrong? Why did the previous approach fail?
-2. ROOT CAUSE UPDATE: Was the original root cause analysis accurate?
-3. REVISED PLAN: Produce an updated <plan>...</plan> with the corrected approach.
-4. Then proceed directly to making the fixes.
-"""
+_PLAN_INJECTION = PLAN_INJECTION
+_ACT_INJECTION = ACT_INJECTION
+_VALIDATE_INJECTION = VALIDATE_INJECTION
+_DIAGNOSE_INJECTION = DIAGNOSE_INJECTION
 
 
 class Agent:
@@ -184,32 +98,50 @@ class Agent:
         self._last_run_id: str = ""
         self.control: ExecutionControl = control or ExecutionControl()
         self._active_state_manager: ExecutionStateManager | None = None
+        self._active_project_context: str | None = None
+        self.index_manager = IncrementalIndexManager(
+            project_dir=config.project_dir,
+            exclude_patterns=getattr(config, "exclude_patterns", []),
+            storage=self.storage,
+        )
 
-    def _build_system_prompt(self, project_context: str) -> str:
-        return f"""You are a senior AI software engineer and autonomous coding agent CLI.
-Your goal is to inspect codebases, implement precise modifications, run builds and tests, diagnose any failures, fix them, and report results cleanly.
+    def _build_project_context(
+        self, requirement: str = "", focus_files: list[str] | None = None
+    ) -> str:
+        """Build project context safely, keeping custom 1-arg ContextBuilder mocks compatible."""
+        build_fn = self.context.build
+        try:
+            sig = inspect.signature(build_fn)
+            params = sig.parameters
+            kwargs: dict[str, Any] = {}
+            if "requirement" in params:
+                kwargs["requirement"] = requirement
+            if "focus_files" in params:
+                kwargs["focus_files"] = focus_files
+            if "storage" in params:
+                kwargs["storage"] = self.storage
+            if kwargs:
+                return build_fn(self.config.project_dir, **kwargs)
+        except (TypeError, ValueError):
+            pass
+        return build_fn(self.config.project_dir)
 
-# Core Operating Principles
-1. **Understand First**: Explore the existing codebase structure with `list_directory`, `search_code`, and `read_file` before making any assumptions or modifications.
-2. **Precision & Preservation**: Preserve existing style, naming conventions, and unrelated functionality. Avoid unintended edits.
-3. **Verification**: Always run existing unit tests or test commands using `run_command` to verify your changes. If tests fail, analyze the error output and iteratively fix your code until tests pass.
-4. **Actionable Communication**: State your concise plan, execute tools, and upon finishing provide a clear summary of all modified files and verified test results.
-
-# Available Tools
-- `read_file`: Read specific files or line slices (with line numbers).
-- `edit_file`: Make precise, targeted changes to existing files by replacing unique snippets. ALWAYS prefer this over write_file for existing code!
-- `write_file`: Create brand new files or completely rewrite files.
-- `delete_file`: Delete unnecessary files (subject to confirmation).
-- `list_directory`: Recursively inspect directory tree.
-- `search_code`: Regex search across all code files.
-- `run_command`: Run tests, linters, package builds, or scripts.
-- `run_tests`: Run targeted tests with framework auto-detection and concise failure diagnostics.
-- `git_diff`: View git diff of modified files to verify your changes or inspect repository state.
-- `run_linter`: Auto-detect and run mypy/ruff/flake8/eslint/cargo clippy for static analysis.
-- `verify_output`: Run a command and assert it produces expected output. Use to verify BEHAVIORAL correctness.
-
-{project_context}
-"""
+    def _build_system_prompt(self, project_context: str, phase: str | None = None) -> str:
+        raw_defs = self.tools.get_definitions() if hasattr(self.tools, "get_definitions") else None
+        defs_for_prompt = None
+        if isinstance(raw_defs, list):
+            if phase is not None:
+                enforce = getattr(self.config, "enforce_phase_tool_policy", True)
+                defs_for_prompt = ToolPhasePolicy.filter_definitions(
+                    raw_defs, phase, enforce=enforce
+                )
+            else:
+                defs_for_prompt = raw_defs
+        return build_system_prompt(
+            project_context=project_context,
+            tool_definitions=defs_for_prompt,
+            phase=phase,
+        )
 
     @staticmethod
     def _record_side_effects_into(
@@ -522,6 +454,7 @@ Your goal is to inspect codebases, implement precise modifications, run builds a
     def _invoke_tool_with_budget(self, tc: ToolCall, esm: ExecutionStateManager) -> ToolResult:
         """Execute a tool call while capping command timeout against remaining wall-clock budget."""
         rem = esm.budget.remaining_seconds()
+        effective_tc = tc
         if rem is not None and tc.name in ("run_command", "run_tests", "verify_output"):
             capped_sec = max(1, int(rem))
             new_inputs = dict(tc.input or {})
@@ -530,8 +463,23 @@ Your goal is to inspect codebases, implement precise modifications, run builds a
                 new_inputs["timeout"] = min(existing, capped_sec)
             else:
                 new_inputs["timeout"] = capped_sec
-            return self.tools.execute(ToolCall(id=tc.id, name=tc.name, input=new_inputs))
-        return self.tools.execute(tc)
+            effective_tc = ToolCall(id=tc.id, name=tc.name, input=new_inputs)
+
+        if tc.name in ("run_tests", "search_code"):
+            changed = list(
+                dict.fromkeys(
+                    [*esm.state.files_modified, *esm.state.files_created, *esm.state.files_deleted]
+                )
+            )
+            return self.tools.execute(
+                effective_tc,
+                runtime_context={
+                    "phase": esm.state.current_phase,
+                    "changed_files": changed,
+                    "storage": self.storage,
+                },
+            )
+        return self.tools.execute(effective_tc)
 
     def _complete_unexecuted_tool_calls(
         self,
@@ -605,7 +553,13 @@ Your goal is to inspect codebases, implement precise modifications, run builds a
             executable.append(tc)
 
         if executable:
-            read_only_names = {"read_file", "search_code", "list_directory", "git_diff"}
+            read_only_names = {
+                "read_file",
+                "search_code",
+                "list_directory",
+                "git_diff",
+                "inspect_dependencies",
+            }
             can_parallelize = len(executable) > 1 and all(
                 tc.name in read_only_names for tc in executable
             )
@@ -712,7 +666,12 @@ Your goal is to inspect codebases, implement precise modifications, run builds a
 
                     tool_res.content = self._truncate_tool_output(tool_res.content)
                     tool_results.append(tool_res)
-                    esm.loop_detector.record_outcome(tc, tool_res.is_error)
+                    test_scope = (
+                        (tool_res.metadata or {}).get("scope")
+                        if tc.name == "run_tests"
+                        else None
+                    )
+                    esm.loop_detector.record_outcome(tc, tool_res.is_error, test_scope=test_scope)
                     self._record_side_effects_into(
                         tc,
                         tool_res,
@@ -726,6 +685,29 @@ Your goal is to inspect codebases, implement precise modifications, run builds a
                     if tool_res.is_error:
                         self.ui.warning(f"Tool {tc.name} reported error: {tool_res.content[:120]}")
                     else:
+                        if tc.name in ("write_file", "edit_file") and (tc.input or {}).get("path"):
+                            try:
+                                self.index_manager.refresh_path(str(tc.input["path"]))
+                            except Exception:
+                                pass
+                        elif tc.name == "delete_file" and (tc.input or {}).get("path"):
+                            try:
+                                self.index_manager.remove_path(str(tc.input["path"]))
+                            except Exception:
+                                pass
+                        elif tc.name == "run_tests":
+                            scope = (tool_res.metadata or {}).get("scope", "")
+                            if scope == "full":
+                                try:
+                                    self.storage.set_memory("verified_test_command", "run_tests (full suite)")
+                                except Exception:
+                                    pass
+                        elif tc.name == "run_linter":
+                            try:
+                                lint_target = str((tc.input or {}).get("path", "."))
+                                self.storage.set_memory("verified_lint_target", lint_target)
+                            except Exception:
+                                pass
                         preview = tool_res.content.splitlines()[0] if tool_res.content else ""
                         if len(preview) > 100:
                             preview = preview[:97] + "..."
@@ -768,7 +750,22 @@ Your goal is to inspect codebases, implement precise modifications, run builds a
             step_header = f"Step {esm.state.total_iterations}/{self.config.max_iterations}"
             self.logger.debug("--- %s (%s) ---", step_header, esm.state.current_phase)
 
-            token_budget = max(20000, self.config.max_tokens * 3)
+            active_system_prompt = system_prompt
+            if self._active_project_context is not None:
+                active_system_prompt = self._build_system_prompt(
+                    self._active_project_context, phase=esm.state.current_phase
+                )
+
+            model_cap = DEFAULT_REGISTRY.get_model(
+                getattr(self.config, "provider", "bedrock"),
+                getattr(self.config, "model", ""),
+            )
+            reserve_output = max(int(self.config.max_tokens), 4096)
+            prompt_est = max(2000, len(active_system_prompt) // 4)
+            token_budget = max(
+                12000,
+                int(model_cap.context_window * 0.65) - reserve_output - prompt_est,
+            )
             self.messages = compact_history(self.messages, token_budget=token_budget)
 
             raw_defs = self.tools.get_definitions()
@@ -777,7 +774,7 @@ Your goal is to inspect codebases, implement precise modifications, run builds a
             )
 
             stream_gen = self.provider.stream_message(
-                system=system_prompt,
+                system=active_system_prompt,
                 messages=self.messages,
                 tools=phase_defs,
             )
@@ -1139,6 +1136,7 @@ Your goal is to inspect codebases, implement precise modifications, run builds a
             esm.handle_exception(exc)
         finally:
             self._active_state_manager = None
+            self._active_project_context = None
 
         self._sync_agent_caches(esm)
         result = esm.to_agent_result()
@@ -1226,8 +1224,19 @@ Your goal is to inspect codebases, implement precise modifications, run builds a
 
         try:
             with self.ui.spinner("Rebuilding project context for recovery..."):
-                project_context = self.context.build(self.config.project_dir)
-            system_prompt = self._build_system_prompt(project_context)
+                focus = list(
+                    dict.fromkeys(
+                        [*esm.state.files_modified, *esm.state.files_created]
+                    )
+                )
+                project_context = self._build_project_context(
+                    requirement=esm.state.requirement,
+                    focus_files=focus or None,
+                )
+            self._active_project_context = project_context
+            system_prompt = self._build_system_prompt(
+                project_context, phase=esm.state.current_phase
+            )
         except KeyboardInterrupt:
             return self._finalize_setup_abort(esm, interrupted=True)
         except Exception as exc:
@@ -1275,16 +1284,17 @@ Your goal is to inspect codebases, implement precise modifications, run builds a
 
             # 1. Analyze and build project context
             with self.ui.spinner("Analyzing project context..."):
-                project_context = self.context.build(self.config.project_dir)
+                project_context = self._build_project_context(requirement=requirement)
 
-            system_prompt = self._build_system_prompt(project_context)
+            self._active_project_context = project_context
+            initial_phase = AgentPhase.PLAN.value if use_pav else "DIRECT"
+            system_prompt = self._build_system_prompt(project_context, phase=initial_phase)
 
             if use_pav:
                 self.ui.info(
                     f"[Reasoning Loop] Complexity: {esm.state.complexity} -> PAV mode active"
                 )
 
-            initial_phase = AgentPhase.PLAN.value if use_pav else "DIRECT"
             esm.transition(
                 ExecutionStatus.RUNNING,
                 trigger="init_complete",
