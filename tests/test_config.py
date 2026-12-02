@@ -135,3 +135,45 @@ class TestConfig:
         cfg = load_config({})
         assert cfg.reasoning_mode == "always"
         assert cfg.max_replan_cycles == 4
+
+    def test_execution_guardrail_defaults_and_overrides(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ):
+        monkeypatch.chdir(tmp_path)
+        for key in (
+            "CODER_AGENT_MAX_EXECUTION_SECONDS",
+            "CODER_AGENT_MAX_RUN_TOKENS",
+            "CODER_AGENT_MAX_COST_USD",
+            "CODER_AGENT_COMPLETION_POLICY",
+            "CODER_AGENT_INTERRUPT_BEHAVIOR",
+        ):
+            monkeypatch.delenv(key, raising=False)
+
+        defaults = load_config({})
+        assert defaults.max_execution_seconds is None
+        assert defaults.max_run_tokens is None
+        assert defaults.max_cost_usd is None
+        assert defaults.budget_warning_ratio == 0.8
+        assert defaults.repeat_tool_warn_threshold == 2
+        assert defaults.repeat_tool_abort_threshold == 4
+        assert defaults.completion_policy == "standard"
+        assert defaults.enforce_phase_tool_policy is True
+        assert defaults.interrupt_behavior == "pause"
+
+        monkeypatch.setenv("CODER_AGENT_MAX_EXECUTION_SECONDS", "120.5")
+        monkeypatch.setenv("CODER_AGENT_MAX_RUN_TOKENS", "50000")
+        monkeypatch.setenv("CODER_AGENT_MAX_COST_USD", "1.25")
+        monkeypatch.setenv("CODER_AGENT_COMPLETION_POLICY", "strict")
+        monkeypatch.setenv("CODER_AGENT_INTERRUPT_BEHAVIOR", "cancel")
+
+        env_cfg = load_config({})
+        assert env_cfg.max_execution_seconds == 120.5
+        assert env_cfg.max_run_tokens == 50000
+        assert env_cfg.max_cost_usd == 1.25
+        assert env_cfg.completion_policy == "strict"
+        assert env_cfg.interrupt_behavior == "cancel"
+
+        cli_cfg = load_config({"max_run_tokens": 1000, "max_cost_usd": 0.5, "completion_policy": "standard"})
+        assert cli_cfg.max_run_tokens == 1000
+        assert cli_cfg.max_cost_usd == 0.5
+        assert cli_cfg.completion_policy == "standard"

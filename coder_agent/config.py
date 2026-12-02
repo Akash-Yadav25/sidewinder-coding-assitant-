@@ -70,6 +70,25 @@ class Config:
     complexity_threshold_words: int = 25  # Word count above which "auto" triggers PAV
     max_tool_output_chars: int = 6000  # Truncate tool output beyond this
 
+    # Execution-state guardrails & policy configuration
+    max_execution_seconds: float | None = None  # Active wall-clock limit (None = unlimited)
+    max_run_tokens: int | None = None  # Cumulative run token cap (None = unlimited)
+    max_cost_usd: float | None = None  # Cumulative USD cap (None = unlimited)
+    budget_warning_ratio: float = 0.8  # Emit soft warning once ratio is reached
+    repeat_tool_warn_threshold: int = 2  # Identical repeats before corrective nudge
+    repeat_tool_abort_threshold: int = 4  # Identical repeats before LOOP_DETECTED abort
+    completion_policy: str = "standard"  # "standard" | "strict"
+    enforce_phase_tool_policy: bool = True  # Enforce read-only tools in PLAN/DIAGNOSE/VALIDATE
+    interrupt_behavior: str = "pause"  # "pause" | "cancel" on first Ctrl+C
+
+
+def _first_present(*values: Any) -> Any:
+    """Return the first non-None and non-empty-string configuration value."""
+    for v in values:
+        if v is not None and v != "":
+            return v
+    return None
+
 
 def _load_dotenv_if_present(env_path: Path) -> None:
     """Simple stdlib parser for .env files without external dependencies."""
@@ -248,6 +267,72 @@ def load_config(cli_args: dict[str, Any] | None = None) -> Config:
         or 6000
     )
 
+    # 10. Execution-state guardrails & policy settings
+    raw_max_exec = _first_present(
+        cli_args.get("max_execution_seconds"),
+        os.environ.get("CODER_AGENT_MAX_EXECUTION_SECONDS"),
+        file_cfg.get("max_execution_seconds"),
+    )
+    max_execution_seconds = float(raw_max_exec) if raw_max_exec is not None else None
+
+    raw_max_run_tokens = _first_present(
+        cli_args.get("max_run_tokens"),
+        os.environ.get("CODER_AGENT_MAX_RUN_TOKENS"),
+        file_cfg.get("max_run_tokens"),
+    )
+    max_run_tokens = int(raw_max_run_tokens) if raw_max_run_tokens is not None else None
+
+    raw_max_cost = _first_present(
+        cli_args.get("max_cost_usd"),
+        os.environ.get("CODER_AGENT_MAX_COST_USD"),
+        file_cfg.get("max_cost_usd"),
+    )
+    max_cost_usd = float(raw_max_cost) if raw_max_cost is not None else None
+
+    raw_warn_ratio = _first_present(
+        cli_args.get("budget_warning_ratio"),
+        file_cfg.get("budget_warning_ratio"),
+    )
+    budget_warning_ratio = float(raw_warn_ratio) if raw_warn_ratio is not None else 0.8
+
+    raw_repeat_warn = _first_present(
+        cli_args.get("repeat_tool_warn_threshold"),
+        file_cfg.get("repeat_tool_warn_threshold"),
+    )
+    repeat_tool_warn_threshold = int(raw_repeat_warn) if raw_repeat_warn is not None else 2
+
+    raw_repeat_abort = _first_present(
+        cli_args.get("repeat_tool_abort_threshold"),
+        file_cfg.get("repeat_tool_abort_threshold"),
+    )
+    repeat_tool_abort_threshold = int(raw_repeat_abort) if raw_repeat_abort is not None else 4
+
+    completion_policy = str(
+        _first_present(
+            cli_args.get("completion_policy"),
+            os.environ.get("CODER_AGENT_COMPLETION_POLICY"),
+            file_cfg.get("completion_policy"),
+            "standard",
+        )
+    ).lower()
+
+    raw_enforce_policy = _first_present(
+        cli_args.get("enforce_phase_tool_policy"),
+        file_cfg.get("enforce_phase_tool_policy"),
+    )
+    enforce_phase_tool_policy = (
+        bool(raw_enforce_policy) if raw_enforce_policy is not None else True
+    )
+
+    interrupt_behavior = str(
+        _first_present(
+            cli_args.get("interrupt_behavior"),
+            os.environ.get("CODER_AGENT_INTERRUPT_BEHAVIOR"),
+            file_cfg.get("interrupt_behavior"),
+            "pause",
+        )
+    ).lower()
+
     return Config(
         provider=provider,
         model=model,
@@ -272,4 +357,13 @@ def load_config(cli_args: dict[str, Any] | None = None) -> Config:
         reasoning_mode=reasoning_mode,
         complexity_threshold_words=complexity_threshold_words,
         max_tool_output_chars=max_tool_output_chars,
+        max_execution_seconds=max_execution_seconds,
+        max_run_tokens=max_run_tokens,
+        max_cost_usd=max_cost_usd,
+        budget_warning_ratio=budget_warning_ratio,
+        repeat_tool_warn_threshold=repeat_tool_warn_threshold,
+        repeat_tool_abort_threshold=repeat_tool_abort_threshold,
+        completion_policy=completion_policy,
+        enforce_phase_tool_policy=enforce_phase_tool_policy,
+        interrupt_behavior=interrupt_behavior,
     )

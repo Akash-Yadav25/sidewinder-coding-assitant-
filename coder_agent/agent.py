@@ -5,18 +5,29 @@ from __future__ import annotations
 import ast
 import concurrent.futures
 import logging
-from pathlib import Path
 import re
-from typing import TYPE_CHECKING, Any
+import signal
+import threading
+from contextlib import contextmanager
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Generator
 
 from coder_agent.compactor import compact_history
+from coder_agent.execution_state import (
+    CompletionEvaluator,
+    ExecutionControl,
+    ExecutionStateManager,
+    StopDirective,
+)
 from coder_agent.git import GitManager
-from coder_agent.providers.cost import calculate_cost
+from coder_agent.providers.resilience import RetryConfig, RetryInterruptedError
 from coder_agent.storage.db import SessionStore
 from coder_agent.types import (
     AgentPhase,
     AgentResult,
+    ExecutionStatus,
     Message,
+    TerminationReason,
     ToolCall,
     ToolResult,
     ValidationCheck,
@@ -149,6 +160,7 @@ class Agent:
         logger: logging.Logger | None = None,
         session_id: str | None = None,
         storage: SessionStore | None = None,
+        control: ExecutionControl | None = None,
     ):
         self.provider = provider
         self.tools = tools
@@ -161,12 +173,17 @@ class Agent:
         self.storage = storage or SessionStore(config.project_dir)
         provider_name = str(getattr(provider, "name", "unknown")) if provider else ""
         model_name = str(config.model) if config and config.model else ""
-        self.session_id = session_id or self.storage.create_session(
-            provider=provider_name, model=model_name
+        self.session_id = self.storage.create_session(
+            session_id=session_id,
+            provider=provider_name,
+            model=model_name,
         )
         self.messages: list[dict[str, Any]] = []
         self._last_phase_history: list[str] = []
         self._last_plan_text: str = ""
+        self._last_run_id: str = ""
+        self.control: ExecutionControl = control or ExecutionControl()
+        self._active_state_manager: ExecutionStateManager | None = None
 
     def _build_system_prompt(self, project_context: str) -> str:
         return f"""You are a senior AI software engineer and autonomous coding agent CLI.
@@ -194,10 +211,17 @@ Your goal is to inspect codebases, implement precise modifications, run builds a
 {project_context}
 """
 
-    def _track_tool_side_effects(
-        self, tool_call: ToolCall, tool_result: ToolResult, result: AgentResult
+    @staticmethod
+    def _record_side_effects_into(
+        tool_call: ToolCall,
+        tool_result: ToolResult,
+        files_created: list[str],
+        files_modified: list[str],
+        files_deleted: list[str],
+        commands_run: list[dict[str, Any]],
+        errors: list[str],
     ) -> None:
-        """Record created, modified, deleted files and commands into the AgentResult."""
+        """Shared side-effect recorder writing into either AgentResult or ExecutionState lists."""
         name = tool_call.name
         inputs = tool_call.input or {}
 
@@ -219,25 +243,39 @@ Your goal is to inspect codebases, implement precise modifications, run builds a
                     exit_code = 1 if tool_result.is_error else 0
             elif tool_result.is_error:
                 exit_code = 1
-            result.commands_run.append({"command": cmd_str, "exit_code": exit_code})
+            commands_run.append({"command": cmd_str, "exit_code": exit_code})
 
         if tool_result.is_error:
-            result.errors.append(f"Tool {name} failed: {tool_result.content[:150]}")
+            errors.append(f"Tool {name} failed: {tool_result.content[:150]}")
             return
 
         if name in ("write_file", "edit_file"):
             filepath = inputs.get("path", "")
             if name == "write_file" and "Created new file" in tool_result.content:
-                if filepath not in result.files_created:
-                    result.files_created.append(filepath)
+                if filepath not in files_created:
+                    files_created.append(filepath)
             else:
-                if filepath not in result.files_modified and filepath not in result.files_created:
-                    result.files_modified.append(filepath)
+                if filepath not in files_modified and filepath not in files_created:
+                    files_modified.append(filepath)
 
         elif name == "delete_file":
             filepath = inputs.get("path", "")
-            if filepath not in result.files_deleted:
-                result.files_deleted.append(filepath)
+            if filepath not in files_deleted:
+                files_deleted.append(filepath)
+
+    def _track_tool_side_effects(
+        self, tool_call: ToolCall, tool_result: ToolResult, result: AgentResult
+    ) -> None:
+        """Record created, modified, deleted files and commands into the AgentResult."""
+        self._record_side_effects_into(
+            tool_call=tool_call,
+            tool_result=tool_result,
+            files_created=result.files_created,
+            files_modified=result.files_modified,
+            files_deleted=result.files_deleted,
+            commands_run=result.commands_run,
+            errors=result.errors,
+        )
 
     def _run_self_review(self, result: AgentResult) -> list[str]:
         """Perform autonomous self-review of modified files (AST syntax & sanity check)."""
@@ -362,29 +400,386 @@ Your goal is to inspect codebases, implement precise modifications, run builds a
 
         return checks
 
-    def _persist_message(self, **kwargs) -> None:
+    def _persist_message(self, **kwargs) -> int:
         try:
-            self.storage.save_message(self.session_id, **kwargs)
+            row_id = self.storage.save_message(self.session_id, **kwargs)
+            return int(row_id or 0)
         except Exception as e:
             self.logger.debug("Failed to persist message: %s", e)
+            return 0
 
-    def _run_inner_loop(self, result: AgentResult, system_prompt: str) -> AgentResult:
-        """Core execution loop for a single phase or single requirement."""
-        iteration = 0
-        while iteration < self.config.max_iterations:
-            iteration += 1
-            step_header = f"Step {iteration}/{self.config.max_iterations}"
-            self.logger.debug("--- %s ---", step_header)
+    def _append_and_persist(self, esm: ExecutionStateManager, **msg_kwargs: Any) -> None:
+        """Append message to in-memory history, persist to SQLite, and advance watermark."""
+        msg: dict[str, Any] = {"role": msg_kwargs["role"]}
+        if "content" in msg_kwargs:
+            msg["content"] = msg_kwargs["content"]
+        if "tool_calls" in msg_kwargs:
+            msg["tool_calls"] = msg_kwargs["tool_calls"]
+        if "results" in msg_kwargs:
+            msg["results"] = msg_kwargs["results"]
+        self.messages.append(msg)
 
-            # Auto-compact conversation history if approaching token limits
+        row_id = self._persist_message(**msg_kwargs)
+        if row_id > 0:
+            esm.state.message_watermark_id = row_id
+
+    def _sync_agent_caches(self, esm: ExecutionStateManager) -> None:
+        """Keep legacy Agent inspection attributes synchronized with ExecutionState."""
+        self._last_phase_history = list(esm.state.phase_history)
+        self._last_plan_text = esm.state.plan_text
+        self._last_run_id = esm.state.run_id
+
+    def _apply_stop_directive(
+        self, esm: ExecutionStateManager, directive: StopDirective
+    ) -> None:
+        """Apply a guardrail, pause, or cancellation StopDirective to ExecutionStateManager."""
+        if not directive.target_status or not directive.reason:
+            return
+        if directive.target_status in {
+            ExecutionStatus.FAILED,
+            ExecutionStatus.TIMED_OUT,
+            ExecutionStatus.BUDGET_EXCEEDED,
+            ExecutionStatus.LOOP_DETECTED,
+        }:
+            if directive.message and directive.message not in esm.state.errors:
+                esm.state.errors.append(directive.message)
+            self.ui.warning(directive.message or f"Stopped: {directive.target_status.value}")
+        elif directive.target_status == ExecutionStatus.PAUSED:
+            self.ui.warning(directive.message or "Execution paused at safe checkpoint.")
+            if not esm.state.last_summary:
+                esm.state.last_summary = (
+                    f"Execution paused (run_id={esm.state.run_id}, phase={esm.state.current_phase}). "
+                    "Use /resume or --resume to continue."
+                )
+        elif directive.target_status == ExecutionStatus.CANCELLED:
+            self.ui.warning(directive.message or "Execution cancelled by user.")
+            if "Execution cancelled by user" not in esm.state.errors:
+                esm.state.errors.append(directive.message or "Execution cancelled by user")
+
+        esm.finalize(
+            directive.target_status,
+            directive.reason,
+            detail=directive.message,
+        )
+
+    @contextmanager
+    def _provider_retry_context(
+        self, esm: ExecutionStateManager
+    ) -> Generator[None, None, None]:
+        """Bind cooperative cancel/time hooks onto provider RetryConfig if supported."""
+        retry_cfg = getattr(self.provider, "retry_config", None)
+        if not isinstance(retry_cfg, RetryConfig):
+            yield
+            return
+
+        orig_cancel = retry_cfg.cancel_check
+        orig_sleep = retry_cfg.sleep_fn
+        orig_rem = retry_cfg.remaining_time_fn
+        retry_cfg.cancel_check = esm.control.should_interrupt
+        retry_cfg.remaining_time_fn = esm.budget.remaining_seconds
+        retry_cfg.sleep_fn = lambda s: esm.control.wait_interruptible(
+            s, remaining_budget_fn=esm.budget.remaining_seconds
+        )
+        try:
+            yield
+        finally:
+            retry_cfg.cancel_check = orig_cancel
+            retry_cfg.sleep_fn = orig_sleep
+            retry_cfg.remaining_time_fn = orig_rem
+
+    @contextmanager
+    def _signal_guard(self, esm: ExecutionStateManager) -> Generator[None, None, None]:
+        """Install cooperative SIGINT handler during active execution on the main thread."""
+        if threading.current_thread() is not threading.main_thread():
+            yield
+            return
+
+        prev_handler = signal.getsignal(signal.SIGINT)
+        interrupt_mode = getattr(self.config, "interrupt_behavior", "pause").lower()
+        sigint_count = 0
+
+        def _on_sigint(signum: int, frame: Any) -> None:
+            nonlocal sigint_count
+            sigint_count += 1
+            if interrupt_mode == "pause" and sigint_count == 1:
+                esm.control.request_pause("Execution paused by user (Ctrl+C).")
+                self.ui.warning(
+                    "\n[Ctrl+C received: pausing cleanly at safe boundary... Press Ctrl+C again to cancel immediately.]"
+                )
+                return
+            esm.control.request_cancel("User forced cancellation with Ctrl+C.")
+            raise KeyboardInterrupt
+
+        try:
+            signal.signal(signal.SIGINT, _on_sigint)
+            yield
+        finally:
+            try:
+                signal.signal(signal.SIGINT, prev_handler)
+            except Exception:
+                pass
+
+    def _invoke_tool_with_budget(self, tc: ToolCall, esm: ExecutionStateManager) -> ToolResult:
+        """Execute a tool call while capping command timeout against remaining wall-clock budget."""
+        rem = esm.budget.remaining_seconds()
+        if rem is not None and tc.name in ("run_command", "run_tests", "verify_output"):
+            capped_sec = max(1, int(rem))
+            new_inputs = dict(tc.input or {})
+            existing = new_inputs.get("timeout")
+            if isinstance(existing, (int, float)) and existing > 0:
+                new_inputs["timeout"] = min(existing, capped_sec)
+            else:
+                new_inputs["timeout"] = capped_sec
+            return self.tools.execute(ToolCall(id=tc.id, name=tc.name, input=new_inputs))
+        return self.tools.execute(tc)
+
+    def _complete_unexecuted_tool_calls(
+        self,
+        esm: ExecutionStateManager,
+        tool_calls: list[ToolCall],
+        existing_results: list[ToolResult],
+        reason_text: str,
+    ) -> None:
+        """Fill synthetic ToolResult entries for unfinished tool calls so messages remain API-valid."""
+        done_ids = {r.tool_use_id for r in existing_results}
+        results = list(existing_results)
+        for tc in tool_calls:
+            if tc.id not in done_ids:
+                results.append(
+                    ToolResult(
+                        tool_use_id=tc.id,
+                        content=reason_text,
+                        is_error=True,
+                    )
+                )
+        self._append_and_persist(esm, role="tool_results", results=results)
+
+    def _run_tool_batch(
+        self, esm: ExecutionStateManager, tool_calls: list[ToolCall]
+    ) -> None:
+        """Validate, execute, record, and persist a batch of LLM tool calls."""
+        tool_results: list[ToolResult] = []
+        loop_warnings: list[str] = []
+        executable: list[ToolCall] = []
+
+        for tc in tool_calls:
+            if not esm.is_tool_allowed(tc.name):
+                res = ToolResult(
+                    tool_use_id=tc.id,
+                    content=(
+                        f"Policy violation: Tool '{tc.name}' is not permitted "
+                        f"in phase '{esm.state.current_phase}'."
+                    ),
+                    is_error=True,
+                )
+                tool_results.append(res)
+                self._record_side_effects_into(
+                    tc,
+                    res,
+                    esm.state.files_created,
+                    esm.state.files_modified,
+                    esm.state.files_deleted,
+                    esm.state.commands_run,
+                    esm.state.errors,
+                )
+                continue
+
+            action, detail = esm.loop_detector.evaluate_next_call(tc)
+            if action == "abort":
+                abort_msg = detail or f"Repeated tool-call loop detected on '{tc.name}'."
+                self._complete_unexecuted_tool_calls(esm, tool_calls, tool_results, abort_msg)
+                self._apply_stop_directive(
+                    esm,
+                    StopDirective(
+                        should_stop=True,
+                        target_status=ExecutionStatus.LOOP_DETECTED,
+                        reason=TerminationReason.REPEATED_TOOL_LOOP,
+                        message=abort_msg,
+                    ),
+                )
+                return
+            if action == "warn" and detail and detail not in loop_warnings:
+                loop_warnings.append(detail)
+                self.ui.warning(f"[Loop Guard]: {detail}")
+
+            executable.append(tc)
+
+        if executable:
+            read_only_names = {"read_file", "search_code", "list_directory", "git_diff"}
+            can_parallelize = len(executable) > 1 and all(
+                tc.name in read_only_names for tc in executable
+            )
+
+            if can_parallelize:
+                self.ui.info(f"Executing {len(executable)} read-only requests in parallel...")
+                with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=min(4, len(executable))
+                ) as executor:
+                    future_to_tc = {
+                        executor.submit(self._invoke_tool_with_budget, tc, esm): tc
+                        for tc in executable
+                    }
+                    for future in concurrent.futures.as_completed(future_to_tc):
+                        tc = future_to_tc[future]
+                        try:
+                            tool_res = future.result()
+                        except Exception as e:
+                            tool_res = ToolResult(
+                                tool_use_id=tc.id,
+                                content=f"Error executing {tc.name}: {e}",
+                                is_error=True,
+                            )
+                        tool_res.content = self._truncate_tool_output(tool_res.content)
+                        tool_results.append(tool_res)
+                        esm.loop_detector.record_outcome(tc, tool_res.is_error)
+                        self._record_side_effects_into(
+                            tc,
+                            tool_res,
+                            esm.state.files_created,
+                            esm.state.files_modified,
+                            esm.state.files_deleted,
+                            esm.state.commands_run,
+                            esm.state.errors,
+                        )
+            else:
+                for tc in executable:
+                    pre_dir = esm.check_interrupts()
+                    if not pre_dir.should_stop:
+                        pre_dir = esm.budget.check_time_limit()
+                    if pre_dir.should_stop:
+                        self._complete_unexecuted_tool_calls(
+                            esm,
+                            tool_calls,
+                            tool_results,
+                            pre_dir.message or "Execution interrupted before tool execution.",
+                        )
+                        self._apply_stop_directive(esm, pre_dir)
+                        return
+
+                    args_summary = ", ".join(f"{k}={v!r}" for k, v in (tc.input or {}).items())
+                    if len(args_summary) > 80:
+                        args_summary = args_summary[:77] + "..."
+                    self.ui.info(f"Tool Request: {self.ui.bold(tc.name)}({args_summary})")
+
+                    try:
+                        tool_res = self._invoke_tool_with_budget(tc, esm)
+                    except KeyboardInterrupt:
+                        self.ui.warning(f"\n[Tool {tc.name} interrupted by user with Ctrl+C]")
+                        tool_res = ToolResult(
+                            tool_use_id=tc.id,
+                            content="Operation interrupted by user (Ctrl+C).",
+                            is_error=True,
+                        )
+                        tool_res.content = self._truncate_tool_output(tool_res.content)
+                        tool_results.append(tool_res)
+                        esm.loop_detector.record_outcome(tc, True)
+                        self._record_side_effects_into(
+                            tc,
+                            tool_res,
+                            esm.state.files_created,
+                            esm.state.files_modified,
+                            esm.state.files_deleted,
+                            esm.state.commands_run,
+                            esm.state.errors,
+                        )
+                        self._complete_unexecuted_tool_calls(
+                            esm,
+                            tool_calls,
+                            tool_results,
+                            "Operation interrupted by user (Ctrl+C).",
+                        )
+                        target_status = (
+                            ExecutionStatus.PAUSED
+                            if getattr(self.config, "interrupt_behavior", "pause").lower() == "pause"
+                            and not esm.control.is_cancelled()
+                            else ExecutionStatus.CANCELLED
+                        )
+                        target_reason = (
+                            TerminationReason.USER_PAUSED
+                            if target_status == ExecutionStatus.PAUSED
+                            else TerminationReason.USER_CANCELLED
+                        )
+                        self._apply_stop_directive(
+                            esm,
+                            StopDirective(
+                                should_stop=True,
+                                target_status=target_status,
+                                reason=target_reason,
+                                message="Interrupted during tool execution (Ctrl+C).",
+                            ),
+                        )
+                        return
+
+                    tool_res.content = self._truncate_tool_output(tool_res.content)
+                    tool_results.append(tool_res)
+                    esm.loop_detector.record_outcome(tc, tool_res.is_error)
+                    self._record_side_effects_into(
+                        tc,
+                        tool_res,
+                        esm.state.files_created,
+                        esm.state.files_modified,
+                        esm.state.files_deleted,
+                        esm.state.commands_run,
+                        esm.state.errors,
+                    )
+
+                    if tool_res.is_error:
+                        self.ui.warning(f"Tool {tc.name} reported error: {tool_res.content[:120]}")
+                    else:
+                        preview = tool_res.content.splitlines()[0] if tool_res.content else ""
+                        if len(preview) > 100:
+                            preview = preview[:97] + "..."
+                        self.logger.debug("Tool %s executed: %s", tc.name, preview)
+
+        self._append_and_persist(esm, role="tool_results", results=tool_results)
+
+        if loop_warnings:
+            nudge = (
+                "[Loop Guard Warning]\n"
+                + "\n".join(f"- {w}" for w in loop_warnings)
+            )
+            self._append_and_persist(esm, role="user", content=nudge)
+
+        esm.persist_snapshot()
+
+        post_dir = esm.check_interrupts()
+        if not post_dir.should_stop:
+            post_dir = esm.budget.check_time_limit()
+        if post_dir.should_stop:
+            self._apply_stop_directive(esm, post_dir)
+
+    def _run_managed_phase(
+        self,
+        esm: ExecutionStateManager,
+        system_prompt: str,
+        run_self_review_on_end: bool = False,
+        validate_completion: bool = False,
+    ) -> str:
+        """Execute a single phase or direct loop governed by ExecutionStateManager."""
+        while esm.state.status == ExecutionStatus.RUNNING:
+            pre_dir, pre_warnings = esm.before_turn()
+            for w in pre_warnings:
+                self.ui.warning(f"[Budget Warning]: {w}")
+            if pre_dir.should_stop:
+                self._apply_stop_directive(esm, pre_dir)
+                return esm.state.last_summary
+
+            esm.increment_iteration()
+            step_header = f"Step {esm.state.total_iterations}/{self.config.max_iterations}"
+            self.logger.debug("--- %s (%s) ---", step_header, esm.state.current_phase)
+
             token_budget = max(20000, self.config.max_tokens * 3)
             self.messages = compact_history(self.messages, token_budget=token_budget)
 
-            # Stream or request response from LLM
+            raw_defs = self.tools.get_definitions()
+            phase_defs = (
+                esm.allowed_tool_definitions(raw_defs) if isinstance(raw_defs, list) else raw_defs
+            )
+
             stream_gen = self.provider.stream_message(
                 system=system_prompt,
                 messages=self.messages,
-                tools=self.tools.get_definitions(),
+                tools=phase_defs,
             )
 
             assistant_text_chunks: list[str] = []
@@ -397,17 +792,47 @@ Your goal is to inspect codebases, implement precise modifications, run builds a
                         self.ui.stream_token(chunk)
                     elif isinstance(chunk, Message):
                         final_message = chunk
-            except KeyboardInterrupt:
-                self.ui.warning("\n[Interrupted generation with Ctrl+C]")
-                result.success = False
-                result.errors.append("User interrupted LLM generation with Ctrl+C")
-                break
+                    if esm.control.is_cancelled():
+                        raise KeyboardInterrupt
+            except (KeyboardInterrupt, RetryInterruptedError):
+                if assistant_text_chunks:
+                    print()
+                intr_dir = esm.check_interrupts()
+                if not intr_dir.should_stop:
+                    intr_dir = esm.budget.check_time_limit()
+                if not intr_dir.should_stop:
+                    target_status = (
+                        ExecutionStatus.PAUSED
+                        if getattr(self.config, "interrupt_behavior", "pause").lower() == "pause"
+                        and not esm.control.is_cancelled()
+                        else ExecutionStatus.CANCELLED
+                    )
+                    target_reason = (
+                        TerminationReason.USER_PAUSED
+                        if target_status == ExecutionStatus.PAUSED
+                        else TerminationReason.USER_CANCELLED
+                    )
+                    msg = (
+                        "User paused LLM generation with Ctrl+C."
+                        if target_status == ExecutionStatus.PAUSED
+                        else "User interrupted LLM generation with Ctrl+C"
+                    )
+                    intr_dir = StopDirective(
+                        should_stop=True,
+                        target_status=target_status,
+                        reason=target_reason,
+                        message=msg,
+                    )
+                self._apply_stop_directive(esm, intr_dir)
+                return ""
             except Exception as e:
                 self.logger.error("LLM generation failed: %s", e)
-                result.success = False
-                result.errors.append(f"LLM communication error: {e}")
                 self.ui.error(f"LLM communication error: {e}")
-                break
+                err_msg = f"LLM communication error: {e}"
+                if err_msg not in esm.state.errors:
+                    esm.state.errors.append(err_msg)
+                esm.handle_exception(e)
+                return ""
 
             if final_message is None:
                 final_message = Message(
@@ -419,268 +844,456 @@ Your goal is to inspect codebases, implement precise modifications, run builds a
             if assistant_text_chunks:
                 print()
 
-            result.total_tokens.add(final_message.usage)
-
-            self.messages.append(
-                {
-                    "role": "assistant",
-                    "content": final_message.content,
-                    "tool_calls": final_message.tool_calls,
-                }
-            )
-            self._persist_message(
+            self._append_and_persist(
+                esm,
                 role="assistant",
                 content=final_message.content,
                 tool_calls=final_message.tool_calls,
             )
 
-            # Check if LLM finished without calling tools
+            usage_dir, usage_warnings = esm.record_llm_turn(final_message.usage)
+            for w in usage_warnings:
+                self.ui.warning(f"[Budget Warning]: {w}")
+
+            if usage_dir.should_stop:
+                if final_message.tool_calls:
+                    self._complete_unexecuted_tool_calls(
+                        esm,
+                        final_message.tool_calls,
+                        [],
+                        usage_dir.message or "Budget exceeded before tool execution.",
+                    )
+                self._apply_stop_directive(esm, usage_dir)
+                return final_message.content
+
             if final_message.stop_reason == "end_turn" and not final_message.tool_calls:
-                review_errors = self._run_self_review(result)
-                if review_errors and iteration < self.config.max_iterations:
-                    self.ui.warning(
-                        f"[Self-Review]: Issues found: {len(review_errors)}. Triggering correction turn..."
+                feedback_errors: list[str] = []
+                if validate_completion:
+                    passed, feedback_errors, _ = CompletionEvaluator.evaluate(
+                        esm.state, self.config, self._run_self_review, validation_checks=None
                     )
-                    self.messages.append(
-                        {
-                            "role": "user",
-                            "content": "\n".join(review_errors),
-                        }
-                    )
-                    continue
+                elif run_self_review_on_end:
+                    feedback_errors = self._run_self_review(esm.to_agent_result())
 
-                if review_errors:
-                    result.success = False
-                    result.errors.extend(review_errors)
+                if feedback_errors:
+                    next_dir, _ = esm.before_turn()
+                    if not next_dir.should_stop:
+                        self.ui.warning(
+                            f"[Self-Review / Completion Check]: Issues found ({len(feedback_errors)}). Triggering correction turn..."
+                        )
+                        self._append_and_persist(
+                            esm, role="user", content="\n".join(feedback_errors)
+                        )
+                        esm.persist_snapshot()
+                        continue
 
-                self.logger.info("Agent concluded work with end_turn.")
-                result.summary = final_message.content
-                if result.files_modified or result.files_created:
-                    count = len(result.files_modified) + len(result.files_created)
-                    result.summary += f"\n[Self-Review: Verified {count} files, AST syntax valid]"
-                break
+                    esm.state.errors.extend(feedback_errors)
+                    self._apply_stop_directive(esm, next_dir)
+                    return final_message.content
 
-            # If LLM requested tool calls
+                self.logger.info("Agent concluded phase %s with end_turn.", esm.state.current_phase)
+                summary = final_message.content
+                if (run_self_review_on_end or validate_completion) and (
+                    esm.state.files_modified or esm.state.files_created
+                ):
+                    count = len(esm.state.files_modified) + len(esm.state.files_created)
+                    summary += f"\n[Self-Review: Verified {count} files, AST syntax valid]"
+                esm.state.last_summary = summary
+                esm.persist_snapshot()
+                return summary
+
             if final_message.tool_calls:
-                tool_results: list[ToolResult] = []
-                interrupted_tools = False
+                self._run_tool_batch(esm, final_message.tool_calls)
+            else:
+                esm.persist_snapshot()
 
-                read_only_tool_names = {"read_file", "search_code", "list_directory", "git_diff"}
-                can_parallelize = len(final_message.tool_calls) > 1 and all(
-                    tc.name in read_only_tool_names for tc in final_message.tool_calls
-                )
+        return esm.state.last_summary
 
-                if can_parallelize:
-                    self.ui.info(
-                        f"Executing {len(final_message.tool_calls)} read-only requests in parallel..."
+    def pause(self, reason: str = "User requested pause") -> None:
+        """Cooperatively request pause of any currently active run."""
+        self.control.request_pause(reason)
+
+    def cancel(self, reason: str = "User requested cancellation") -> None:
+        """Cooperatively request cancellation of any currently active run."""
+        self.control.request_cancel(reason)
+
+    def _execute_managed_lifecycle(
+        self,
+        esm: ExecutionStateManager,
+        system_prompt: str,
+        resuming: bool = False,
+    ) -> AgentResult:
+        """Drive direct or PAV lifecycle using ExecutionStateManager until terminal or paused."""
+        self._active_state_manager = esm
+        try:
+            with self._signal_guard(esm), self._provider_retry_context(esm):
+                if esm.state.mode == "direct":
+                    if not resuming:
+                        self._append_and_persist(
+                            esm, role="user", content=esm.state.requirement
+                        )
+                        self.logger.info(
+                            "Starting agent loop for requirement: %s", esm.state.requirement
+                        )
+                        esm.mark_phase("DIRECT", 0)
+                    else:
+                        esm.transition(
+                            ExecutionStatus.RUNNING,
+                            trigger="resume_direct",
+                            to_phase="DIRECT",
+                            cycle=0,
+                            detail="Resumed direct execution",
+                        )
+
+                    summary = self._run_managed_phase(
+                        esm,
+                        system_prompt,
+                        run_self_review_on_end=True,
+                        validate_completion=True,
                     )
-                    with concurrent.futures.ThreadPoolExecutor(
-                        max_workers=min(4, len(final_message.tool_calls))
-                    ) as executor:
-                        future_to_tc = {
-                            executor.submit(self.tools.execute, tc): tc
-                            for tc in final_message.tool_calls
-                        }
-                        for future in concurrent.futures.as_completed(future_to_tc):
-                            tc = future_to_tc[future]
-                            try:
-                                tool_res = future.result()
-                            except Exception as e:
-                                tool_res = ToolResult(
-                                    tool_use_id=tc.id,
-                                    content=f"Error executing {tc.name}: {e}",
-                                    is_error=True,
-                                )
-                            tool_res.content = self._truncate_tool_output(tool_res.content)
-                            tool_results.append(tool_res)
-                            self._track_tool_side_effects(tc, tool_res, result)
+                    if esm.state.status == ExecutionStatus.RUNNING:
+                        esm.finalize(
+                            ExecutionStatus.COMPLETED,
+                            TerminationReason.SUCCESS,
+                            summary=summary,
+                        )
                 else:
-                    for tc in final_message.tool_calls:
-                        args_summary = ", ".join(f"{k}={v!r}" for k, v in (tc.input or {}).items())
-                        if len(args_summary) > 80:
-                            args_summary = args_summary[:77] + "..."
-                        self.ui.info(f"Tool Request: {self.ui.bold(tc.name)}({args_summary})")
+                    self.logger.info(
+                        "Starting PAV agent loop for requirement: %s", esm.state.requirement
+                    )
+                    pending_resume_phase: str | None = (
+                        esm.state.current_phase if resuming else None
+                    )
+                    start_cycle = esm.state.cycle if resuming else 0
 
-                        try:
-                            tool_res = self.tools.execute(tc)
-                        except KeyboardInterrupt:
-                            self.ui.warning(f"\n[Tool {tc.name} interrupted by user with Ctrl+C]")
-                            tool_res = ToolResult(
-                                tool_use_id=tc.id,
-                                content="Operation interrupted by user (Ctrl+C).",
-                                is_error=True,
+                    # 1. PLAN Phase
+                    if pending_resume_phase is None or pending_resume_phase == AgentPhase.PLAN.value:
+                        self._show_phase(AgentPhase.PLAN, 0)
+                        if pending_resume_phase == AgentPhase.PLAN.value:
+                            esm.transition(
+                                ExecutionStatus.RUNNING,
+                                trigger="resume_plan",
+                                to_phase=AgentPhase.PLAN.value,
+                                cycle=0,
                             )
-                            interrupted_tools = True
-
-                        tool_res.content = self._truncate_tool_output(tool_res.content)
-                        tool_results.append(tool_res)
-                        self._track_tool_side_effects(tc, tool_res, result)
-
-                        if tool_res.is_error:
-                            self.ui.warning(f"Tool {tc.name} reported error: {tool_res.content[:120]}")
+                            pending_resume_phase = None
                         else:
-                            preview = tool_res.content.splitlines()[0] if tool_res.content else ""
-                            if len(preview) > 100:
-                                preview = preview[:97] + "..."
-                            self.logger.debug("Tool %s executed: %s", tc.name, preview)
+                            esm.mark_phase(AgentPhase.PLAN.value, 0)
+                            plan_message = _PLAN_INJECTION + "\n\nTask:\n" + esm.state.requirement
+                            self._append_and_persist(esm, role="user", content=plan_message)
 
-                        if interrupted_tools:
+                        plan_summary = self._run_managed_phase(esm, system_prompt)
+                        if esm.state.status != ExecutionStatus.RUNNING:
+                            self._sync_agent_caches(esm)
+                            result = esm.to_agent_result()
+                            self.ui.summary(result)
+                            return result
+
+                        esm.state.plan_text = self._extract_plan_block(plan_summary)
+                        self._last_plan_text = esm.state.plan_text
+                        esm.persist_snapshot()
+                        start_cycle = 0
+
+                    # 2. Cycles of [DIAGNOSE ->] ACT -> VALIDATE
+                    for cycle in range(start_cycle, self.config.max_replan_cycles + 1):
+                        # DIAGNOSE Phase (cycles > 0)
+                        if cycle > 0 and (
+                            pending_resume_phase is None
+                            or pending_resume_phase == AgentPhase.DIAGNOSE.value
+                        ):
+                            self._show_phase(AgentPhase.DIAGNOSE, cycle)
+                            if pending_resume_phase == AgentPhase.DIAGNOSE.value:
+                                esm.transition(
+                                    ExecutionStatus.RUNNING,
+                                    trigger="resume_diagnose",
+                                    to_phase=AgentPhase.DIAGNOSE.value,
+                                    cycle=cycle,
+                                )
+                                pending_resume_phase = None
+                            else:
+                                esm.mark_phase(AgentPhase.DIAGNOSE.value, cycle)
+                                failed = [
+                                    c for c in esm.state.validation_checks if not c.passed
+                                ]
+                                failure_detail = (
+                                    "\n".join(
+                                        f"  - [{c.name}]: {c.output[:300]}" for c in failed
+                                    )
+                                    if failed
+                                    else "Validation failed."
+                                )
+                                diag_msg = (
+                                    _DIAGNOSE_INJECTION + f"\n\nFailed checks:\n{failure_detail}"
+                                )
+                                self._append_and_persist(esm, role="user", content=diag_msg)
+
+                            diag_summary = self._run_managed_phase(esm, system_prompt)
+                            if esm.state.status != ExecutionStatus.RUNNING:
+                                break
+
+                            revised = self._extract_plan_block(diag_summary)
+                            if revised:
+                                esm.state.plan_text = revised
+                                self._last_plan_text = revised
+                                esm.persist_snapshot()
+
+                        # ACT Phase
+                        act_summary = esm.state.last_summary
+                        if (
+                            pending_resume_phase is None
+                            or pending_resume_phase == AgentPhase.ACT.value
+                        ):
+                            self._show_phase(AgentPhase.ACT, cycle)
+                            if pending_resume_phase == AgentPhase.ACT.value:
+                                esm.transition(
+                                    ExecutionStatus.RUNNING,
+                                    trigger="resume_act",
+                                    to_phase=AgentPhase.ACT.value,
+                                    cycle=cycle,
+                                )
+                                pending_resume_phase = None
+                            else:
+                                esm.mark_phase(AgentPhase.ACT.value, cycle)
+                                act_msg = (
+                                    _ACT_INJECTION
+                                    if cycle == 0
+                                    else _ACT_INJECTION
+                                    + "\n\n(Proceeding with implementation according to revised plan)"
+                                )
+                                self._append_and_persist(esm, role="user", content=act_msg)
+
+                            act_summary = self._run_managed_phase(
+                                esm,
+                                system_prompt,
+                                run_self_review_on_end=True,
+                                validate_completion=False,
+                            )
+                            if esm.state.status != ExecutionStatus.RUNNING:
+                                break
+
+                        # VALIDATE Phase
+                        self._show_phase(AgentPhase.VALIDATE, cycle)
+                        if pending_resume_phase == AgentPhase.VALIDATE.value:
+                            esm.transition(
+                                ExecutionStatus.RUNNING,
+                                trigger="resume_validate",
+                                to_phase=AgentPhase.VALIDATE.value,
+                                cycle=cycle,
+                            )
+                            pending_resume_phase = None
+                        else:
+                            esm.mark_phase(AgentPhase.VALIDATE.value, cycle)
+                            self._append_and_persist(esm, role="user", content=_VALIDATE_INJECTION)
+
+                        val_summary = self._run_managed_phase(esm, system_prompt)
+                        if esm.state.status != ExecutionStatus.RUNNING:
                             break
 
-                self.messages.append({"role": "tool_results", "results": tool_results})
-                self._persist_message(role="tool_results", results=tool_results)
-                if interrupted_tools:
-                    result.success = False
-                    result.errors.append("Execution interrupted by user (Ctrl+C)")
-                    break
+                        checks = self._parse_validation_checks(val_summary)
+                        esm.state.validation_checks = checks
 
-        else:
-            self.logger.warning("Agent reached max iterations without concluding.")
-            result.success = False
-            result.errors.append(f"Exceeded maximum limit of {self.config.max_iterations} iterations.")
+                        all_passed, eval_errors, _ = CompletionEvaluator.evaluate(
+                            esm.state,
+                            self.config,
+                            self._run_self_review,
+                            validation_checks=checks,
+                        )
 
+                        if all_passed:
+                            esm.finalize(
+                                ExecutionStatus.COMPLETED,
+                                TerminationReason.SUCCESS,
+                                summary=act_summary or val_summary,
+                            )
+                            break
+
+                        for err in eval_errors:
+                            if all(c.name not in err for c in checks):
+                                checks.append(
+                                    ValidationCheck(
+                                        name="completion_criteria",
+                                        passed=False,
+                                        output=err,
+                                    )
+                                )
+                        esm.state.validation_checks = checks
+
+                        if cycle >= self.config.max_replan_cycles:
+                            failed_names = [c.name for c in checks if not c.passed]
+                            exhaust_msg = (
+                                f"PAV loop exhausted after {cycle + 1} cycles. "
+                                f"Failed checks: {failed_names}"
+                            )
+                            esm.state.errors.append(exhaust_msg)
+                            esm.finalize(
+                                ExecutionStatus.FAILED,
+                                TerminationReason.MAX_REPLAN_CYCLES,
+                                summary=act_summary or val_summary,
+                                detail=exhaust_msg,
+                            )
+                            break
+                        esm.persist_snapshot()
+
+        except Exception as exc:
+            self.logger.exception("Unhandled error during execution")
+            esm.handle_exception(exc)
+        finally:
+            self._active_state_manager = None
+
+        self._sync_agent_caches(esm)
+        result = esm.to_agent_result()
+        self.ui.summary(result)
         return result
+
+    def _finalize_setup_abort(
+        self,
+        esm: ExecutionStateManager,
+        exc: Exception | None = None,
+        interrupted: bool = False,
+    ) -> AgentResult:
+        """Persist clean terminal failure/cancellation when run() or resume() setup fails."""
+        if interrupted:
+            self._apply_stop_directive(
+                esm,
+                StopDirective(
+                    should_stop=True,
+                    target_status=ExecutionStatus.CANCELLED,
+                    reason=TerminationReason.USER_CANCELLED,
+                    message="Execution cancelled during initialization/recovery (Ctrl+C).",
+                ),
+            )
+        elif exc is not None:
+            esm.handle_exception(exc)
+        self._sync_agent_caches(esm)
+        res = esm.to_agent_result()
+        self.ui.summary(res)
+        return res
+
+    def resume(self, run_id: str | None = None) -> AgentResult:
+        """Resume a PAUSED or interrupted execution run from SQLite."""
+        self.control.reset()
+
+        target_id = run_id
+        if not target_id:
+            rec = self.storage.get_latest_resumable_run(
+                self.session_id
+            ) or self.storage.get_latest_resumable_run()
+            if not rec:
+                msg = "No paused or recoverable execution run found."
+                self.ui.warning(msg)
+                return AgentResult(success=False, summary=msg, errors=[msg])
+            target_id = rec.run_id
+
+        try:
+            esm = ExecutionStateManager.load_for_recovery(
+                storage=self.storage,
+                run_id=target_id,
+                config=self.config,
+                control=self.control,
+            )
+        except Exception as exc:
+            msg = f"Cannot resume run '{target_id}': {exc}"
+            self.ui.error(msg)
+            return AgentResult(success=False, summary=msg, errors=[msg])
+
+        if esm is None:
+            msg = f"Execution run '{target_id}' was not found."
+            self.ui.error(msg)
+            return AgentResult(success=False, summary=msg, errors=[msg])
+
+        self.session_id = esm.state.session_id
+        loaded_msgs = self.storage.get_session_messages(
+            self.session_id,
+            max_message_id=esm.state.message_watermark_id,
+        )
+        if esm.state.message_watermark_id is not None or loaded_msgs:
+            self.messages = loaded_msgs
+
+        if esm.repair_dangling_tool_calls(self.messages):
+            self.ui.warning(
+                "Recovered dangling tool call(s) from interrupted execution before resuming."
+            )
+
+        already_prompted = bool(self.messages) and (
+            esm.state.total_iterations > 0 or bool(esm.state.phase_history)
+        )
+
+        self.ui.info(
+            f"Resuming run {self.ui.bold(esm.state.run_id)} at phase "
+            f"{self.ui.cyan(esm.state.current_phase)} (cycle {esm.state.cycle}, "
+            f"step {esm.state.total_iterations})..."
+        )
+
+        try:
+            with self.ui.spinner("Rebuilding project context for recovery..."):
+                project_context = self.context.build(self.config.project_dir)
+            system_prompt = self._build_system_prompt(project_context)
+        except KeyboardInterrupt:
+            return self._finalize_setup_abort(esm, interrupted=True)
+        except Exception as exc:
+            self.logger.exception("Error rebuilding context during resume")
+            return self._finalize_setup_abort(esm, exc=exc)
+
+        return self._execute_managed_lifecycle(esm, system_prompt, resuming=already_prompted)
 
     def run(self, requirement: str) -> AgentResult:
         """Execute the complete agent lifecycle for a user coding requirement."""
-        # Reset per-run state so stale data from prior tasks doesn't bleed through
+        # Reset per-run caches and transient controls
         self._last_phase_history = []
         self._last_plan_text = ""
+        self._last_run_id = ""
+        self.control.reset()
 
-        result = AgentResult(success=True, summary="")
-        result.complexity = self._estimate_complexity(requirement)
-
-        # 0. Create pre-task checkpoint for instant rollback / recovery
-        checkpoint_id = self.git.create_checkpoint(description=f"pre-task: {requirement[:40]}")
-        result.checkpoint_id = checkpoint_id
-
-        self.ui.info(f"Initializing task with provider: {self.ui.bold(self.provider.name)}")
-
-        # 1. Analyze and build project context
-        with self.ui.spinner("Analyzing project context..."):
-            project_context = self.context.build(self.config.project_dir)
-
-        system_prompt = self._build_system_prompt(project_context)
-
-        # Decide mode
         use_pav = self._should_use_pav(requirement)
-        if use_pav:
-            self.ui.info(f"[Reasoning Loop] Complexity: {result.complexity} -> PAV mode active")
-
-        if not use_pav:
-            # Simple flat mode - direct single-phase loop
-            self.messages.append({"role": "user", "content": requirement})
-            self._persist_message(role="user", content=requirement)
-            self.logger.info("Starting agent loop for requirement: %s", requirement)
-            self._run_inner_loop(result, system_prompt)
-            result.total_cost = calculate_cost(
-                self.config.provider, self.config.model, result.total_tokens
-            )
-            self.ui.summary(result)
-            return result
-
-        # --- PAV MODE ---
-        self.logger.info("Starting PAV agent loop for requirement: %s", requirement)
-
-        # 1. PLAN Phase
-        self._show_phase(AgentPhase.PLAN, 0)
-        result.phase_history.append(AgentPhase.PLAN.value)
-        plan_message = _PLAN_INJECTION + "\n\nTask:\n" + requirement
-        self.messages.append({"role": "user", "content": plan_message})
-        self._persist_message(role="user", content=plan_message)
-
-        plan_res = AgentResult(success=True, summary="")
-        self._run_inner_loop(plan_res, system_prompt)
-        result.total_tokens.add(plan_res.total_tokens)
-        result.plan_text = self._extract_plan_block(plan_res.summary)
-        self._last_plan_text = result.plan_text
-
-        # 2. Cycles of ACT -> VALIDATE -> DIAGNOSE
-        for cycle in range(self.config.max_replan_cycles + 1):
-            if cycle > 0:
-                # DIAGNOSE Phase
-                self._show_phase(AgentPhase.DIAGNOSE, cycle)
-                result.phase_history.append(f"{AgentPhase.DIAGNOSE.value}-{cycle}")
-                failed = [c for c in result.validation_checks if not c.passed]
-                failure_detail = (
-                    "\n".join(f"  - [{c.name}]: {c.output[:300]}" for c in failed)
-                    if failed
-                    else "Validation failed."
-                )
-                diag_msg = _DIAGNOSE_INJECTION + f"\n\nFailed checks:\n{failure_detail}"
-                self.messages.append({"role": "user", "content": diag_msg})
-                self._persist_message(role="user", content=diag_msg)
-
-                diag_res = AgentResult(success=True, summary="")
-                self._run_inner_loop(diag_res, system_prompt)
-                result.total_tokens.add(diag_res.total_tokens)
-                revised = self._extract_plan_block(diag_res.summary)
-                if revised:
-                    result.plan_text = revised
-                    self._last_plan_text = revised
-
-            # ACT Phase
-            self._show_phase(AgentPhase.ACT, cycle)
-            result.phase_history.append(f"{AgentPhase.ACT.value}-{cycle}")
-            act_msg = (
-                _ACT_INJECTION
-                if cycle == 0
-                else _ACT_INJECTION + "\n\n(Proceeding with implementation according to revised plan)"
-            )
-            self.messages.append({"role": "user", "content": act_msg})
-            self._persist_message(role="user", content=act_msg)
-
-            act_res = AgentResult(success=True, summary="")
-            self._run_inner_loop(act_res, system_prompt)
-            result.total_tokens.add(act_res.total_tokens)
-
-            # Merge file side effects and commands
-            for f in act_res.files_modified:
-                if f not in result.files_modified:
-                    result.files_modified.append(f)
-            for f in act_res.files_created:
-                if f not in result.files_created:
-                    result.files_created.append(f)
-            for f in act_res.files_deleted:
-                if f not in result.files_deleted:
-                    result.files_deleted.append(f)
-            result.commands_run.extend(act_res.commands_run)
-            result.errors.extend(act_res.errors)
-            result.summary = act_res.summary
-
-            # VALIDATE Phase
-            self._show_phase(AgentPhase.VALIDATE, cycle)
-            result.phase_history.append(f"{AgentPhase.VALIDATE.value}-{cycle}")
-            self.messages.append({"role": "user", "content": _VALIDATE_INJECTION})
-            self._persist_message(role="user", content=_VALIDATE_INJECTION)
-
-            val_res = AgentResult(success=True, summary="")
-            self._run_inner_loop(val_res, system_prompt)
-            result.total_tokens.add(val_res.total_tokens)
-            result.commands_run.extend(val_res.commands_run)
-
-            checks = self._parse_validation_checks(val_res.summary)
-            result.validation_checks = checks
-
-            critical_checks = [c for c in checks if c.is_critical]
-            all_passed = bool(critical_checks) and all(c.passed for c in critical_checks)
-
-            if all_passed:
-                result.success = True
-                result.replan_count = cycle
-                break
-            elif cycle >= self.config.max_replan_cycles:
-                result.success = False
-                failed_names = [c.name for c in checks if not c.passed]
-                result.errors.append(
-                    f"PAV loop exhausted after {cycle + 1} cycles. Failed checks: {failed_names}"
-                )
-                result.replan_count = cycle
-                break
-
-        self._last_phase_history = list(result.phase_history)
-        result.total_cost = calculate_cost(
-            self.config.provider, self.config.model, result.total_tokens
+        mode = "pav" if use_pav else "direct"
+        esm = ExecutionStateManager.create(
+            session_id=self.session_id,
+            requirement=requirement,
+            mode=mode,
+            config=self.config,
+            storage=self.storage,
+            control=self.control,
         )
-        self.ui.summary(result)
-        return result
+        esm.state.complexity = self._estimate_complexity(requirement)
+        esm.transition(ExecutionStatus.INITIALIZING, trigger="begin_init")
+
+        try:
+            # 0. Create pre-task checkpoint for instant rollback / recovery
+            checkpoint_id = self.git.create_checkpoint(
+                description=f"pre-task: {requirement[:40]}"
+            )
+            esm.state.checkpoint_id = checkpoint_id
+            if checkpoint_id:
+                try:
+                    self.storage.save_checkpoint(
+                        checkpoint_id, self.session_id, f"pre-task: {requirement[:40]}"
+                    )
+                except Exception:
+                    pass
+
+            self.ui.info(f"Initializing task with provider: {self.ui.bold(self.provider.name)}")
+
+            # 1. Analyze and build project context
+            with self.ui.spinner("Analyzing project context..."):
+                project_context = self.context.build(self.config.project_dir)
+
+            system_prompt = self._build_system_prompt(project_context)
+
+            if use_pav:
+                self.ui.info(
+                    f"[Reasoning Loop] Complexity: {esm.state.complexity} -> PAV mode active"
+                )
+
+            initial_phase = AgentPhase.PLAN.value if use_pav else "DIRECT"
+            esm.transition(
+                ExecutionStatus.RUNNING,
+                trigger="init_complete",
+                to_phase=initial_phase,
+            )
+        except KeyboardInterrupt:
+            return self._finalize_setup_abort(esm, interrupted=True)
+        except Exception as exc:
+            self.logger.exception("Error initializing task execution")
+            return self._finalize_setup_abort(esm, exc=exc)
+
+        return self._execute_managed_lifecycle(esm, system_prompt, resuming=False)

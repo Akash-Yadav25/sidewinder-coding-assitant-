@@ -64,3 +64,46 @@ class ProjectMemoryRecord:
     key: str
     value: str
     updated_at: float = field(default_factory=time.time)
+
+
+@dataclass
+class ExecutionRunRecord:
+    """Represents a persisted execution run snapshot in SQLite."""
+
+    run_id: str
+    session_id: str
+    requirement: str
+    mode: str  # "direct" | "pav"
+    status: str
+    state_json: str
+    parent_run_id: str = ""
+    termination_reason: str = ""
+    current_phase: str = "DIRECT"
+    cycle: int = 0
+    total_iterations: int = 0
+    active_elapsed_seconds: float = 0.0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    total_cost_usd: float = 0.0
+    checkpoint_id: str = ""
+    message_watermark_id: int | None = None
+    error_summary: str = ""
+    created_at: float = field(default_factory=time.time)
+    updated_at: float = field(default_factory=time.time)
+    completed_at: float | None = None
+
+
+@dataclass
+class ExecutionTransitionRecord:
+    """Represents an append-only execution state transition audit event."""
+
+    run_id: str
+    seq: int
+    from_status: str
+    to_status: str
+    trigger: str
+    from_phase: str = ""
+    to_phase: str = ""
+    detail: str = ""
+    id: int | None = None
+    created_at: float = field(default_factory=time.time)

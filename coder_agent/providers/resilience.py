@@ -13,6 +13,10 @@ T = TypeVar("T")
 logger = logging.getLogger("coder_agent.resilience")
 
 
+class RetryInterruptedError(InterruptedError):
+    """Raised when a retry backoff is aborted due to cancellation, pause, or timeout."""
+
+
 @dataclass
 class RetryConfig:
     """Configuration for provider retry and exponential backoff."""
@@ -22,6 +26,9 @@ class RetryConfig:
     max_backoff: float = 30.0  # seconds
     backoff_multiplier: float = 2.0
     retryable_status_codes: tuple[int, ...] = (429, 500, 502, 503, 504)
+    cancel_check: Callable[[], bool] | None = None
+    sleep_fn: Callable[[float], None] | None = None
+    remaining_time_fn: Callable[[], float | None] | None = None
 
 
 def is_retryable_exception(exc: Exception, config: RetryConfig | None = None) -> bool:
@@ -85,6 +92,27 @@ def calculate_backoff(attempt: int, config: RetryConfig) -> float:
     return random.uniform(0.5 * base, base)
 
 
+def _wait_for_retry_backoff(sleep_duration: float, cfg: RetryConfig) -> None:
+    """Sleep for ``sleep_duration`` while respecting cooperative cancellation and time limits."""
+    if cfg.cancel_check and cfg.cancel_check():
+        raise RetryInterruptedError("Retry aborted due to pause or cancellation.")
+
+    if cfg.remaining_time_fn is not None:
+        rem = cfg.remaining_time_fn()
+        if rem is not None and rem <= 0:
+            raise RetryInterruptedError("Retry aborted due to execution timeout.")
+        if rem is not None:
+            sleep_duration = min(sleep_duration, rem)
+
+    if cfg.sleep_fn is not None:
+        cfg.sleep_fn(sleep_duration)
+    else:
+        time.sleep(sleep_duration)
+
+    if cfg.cancel_check and cfg.cancel_check():
+        raise RetryInterruptedError("Retry aborted due to pause or cancellation.")
+
+
 def execute_with_retry(
     fn: Callable[[], T],
     config: RetryConfig | None = None,
@@ -96,8 +124,12 @@ def execute_with_retry(
 
     last_exception: Exception | None = None
     for attempt in range(1, cfg.max_retries + 1):
+        if cfg.cancel_check and cfg.cancel_check():
+            raise RetryInterruptedError("Execution aborted prior to LLM retry attempt.")
         try:
             return fn()
+        except RetryInterruptedError:
+            raise
         except Exception as exc:
             last_exception = exc
             if not is_retryable_exception(exc, cfg) or attempt == cfg.max_retries:
@@ -111,7 +143,7 @@ def execute_with_retry(
                 exc,
                 sleep_duration,
             )
-            time.sleep(sleep_duration)
+            _wait_for_retry_backoff(sleep_duration, cfg)
 
     assert last_exception is not None
     raise last_exception
@@ -128,11 +160,15 @@ def stream_with_retry(
 
     last_exception: Exception | None = None
     for attempt in range(1, cfg.max_retries + 1):
+        if cfg.cancel_check and cfg.cancel_check():
+            raise RetryInterruptedError("Stream aborted prior to LLM retry attempt.")
         try:
             stream = stream_factory()
             # Yield from stream
             result = yield from stream
             return result
+        except RetryInterruptedError:
+            raise
         except Exception as exc:
             last_exception = exc
             if not is_retryable_exception(exc, cfg) or attempt == cfg.max_retries:
@@ -146,7 +182,7 @@ def stream_with_retry(
                 exc,
                 sleep_duration,
             )
-            time.sleep(sleep_duration)
+            _wait_for_retry_backoff(sleep_duration, cfg)
 
     assert last_exception is not None
     raise last_exception
