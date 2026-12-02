@@ -62,8 +62,8 @@ def test_input_session_slash_commands_catalog(mock_ui):
     commands = session.SLASH_COMMANDS
     expected = [
         "/help", "/diff", "/undo", "/commit", "/compact", "/cost",
-        "/model", "/phase", "/plan", "/reasoning", "/history",
-        "/reset", "/config", "/clear", "/exit", "/quit",
+        "/model", "/phase", "/plan", "/reasoning", "/runs", "/resume",
+        "/history", "/reset", "/config", "/clear", "/exit", "/quit",
     ]
     for cmd in expected:
         assert cmd in commands

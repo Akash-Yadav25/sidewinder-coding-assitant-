@@ -5,6 +5,8 @@ from __future__ import annotations
 from coder_agent.storage.db import SessionStore
 from coder_agent.storage.models import (
     CheckpointRecord,
+    ExecutionRunRecord,
+    ExecutionTransitionRecord,
     MessageRecord,
     ProjectMemoryRecord,
     SessionRecord,
@@ -18,4 +20,6 @@ __all__ = [
     "ToolCallRecord",
     "CheckpointRecord",
     "ProjectMemoryRecord",
+    "ExecutionRunRecord",
+    "ExecutionTransitionRecord",
 ]

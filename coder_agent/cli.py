@@ -100,6 +100,34 @@ Examples:
         help="Maximum Plan->Act->Validate retry cycles (default: 3)",
     )
     parser.add_argument(
+        "--max-time",
+        dest="max_execution_seconds",
+        type=float,
+        help="Maximum active execution time per run in seconds",
+    )
+    parser.add_argument(
+        "--max-token-budget",
+        dest="max_run_tokens",
+        type=int,
+        help="Maximum cumulative tokens (input+output) per run",
+    )
+    parser.add_argument(
+        "--max-cost",
+        dest="max_cost_usd",
+        type=float,
+        help="Maximum estimated USD expenditure per run",
+    )
+    parser.add_argument(
+        "--completion-policy",
+        choices=["standard", "strict"],
+        help="Completion verification policy: standard (default) or strict",
+    )
+    parser.add_argument(
+        "--interrupt-behavior",
+        choices=["pause", "cancel"],
+        help="First Ctrl+C behavior during execution: pause (default) or cancel",
+    )
+    parser.add_argument(
         "-v",
         "--version",
         action="version",
@@ -135,16 +163,38 @@ def main(argv: list[str] | None = None) -> int:
         config=config,
     )
 
-    # Resolve resume session if requested
+    # Resolve resume session or run_id if requested
     storage = SessionStore(config.project_dir)
     resume_session_id: str | None = None
+    resume_run_id: str | None = None
     if args.resume:
         if args.resume == "latest":
             resume_session_id = storage.get_latest_session_id()
             if not resume_session_id:
                 ui.warning("No prior session found to resume. Starting new session.")
         else:
-            resume_session_id = args.resume
+            run_rec = storage.get_execution_run(args.resume)
+            if run_rec is not None:
+                resume_run_id = run_rec.run_id
+                resume_session_id = run_rec.session_id
+            else:
+                resume_session_id = args.resume
+
+    # Direct non-interactive resumption of an explicit run_id
+    if resume_run_id and not args.interactive and not args.requirement:
+        agent = Agent(
+            provider=provider,
+            tools=tools,
+            context=context,
+            safety=safety,
+            config=config,
+            ui=ui,
+            logger=logger,
+            session_id=resume_session_id,
+            storage=storage,
+        )
+        result = agent.resume(resume_run_id)
+        return 0 if result.success else 1
 
     # Dispatch to interactive mode or direct execution
     if args.interactive or not args.requirement:

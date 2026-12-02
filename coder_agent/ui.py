@@ -206,8 +206,25 @@ class UI:
         print(self.bold(f" {header}"))
         print(self.bold(divider))
 
-        status_str = self.green("SUCCESS") if result.success else self.red("FAILED")
+        if result.success:
+            status_str = self.green("SUCCESS")
+        elif result.termination_status == "paused":
+            status_str = self.yellow("PAUSED")
+        elif result.termination_status == "cancelled":
+            status_str = self.yellow("CANCELLED")
+        elif result.termination_status:
+            status_str = self.red(result.termination_status.upper())
+        else:
+            status_str = self.red("FAILED")
         print(f"Status:          {status_str}")
+        if result.run_id:
+            print(f"Run ID:          {self.dim(result.run_id)}")
+        if result.termination_reason and not result.success:
+            print(f"Reason:          {result.termination_reason}")
+        if result.total_iterations > 0 or result.elapsed_seconds > 0:
+            print(
+                f"Execution:       {result.total_iterations} steps in {result.elapsed_seconds:.2f}s"
+            )
 
         if result.files_created:
             print(f"Files Created:   {len(result.files_created)}")

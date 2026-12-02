@@ -57,11 +57,13 @@ class ToolRegistry:
         except Exception:
             self.mcp = None
 
-    def get_definitions(self) -> list[ToolDefinition]:
-        """Return provider-agnostic definitions for all registered tools."""
+    def get_definitions(self, allowed_tools: set[str] | None = None) -> list[ToolDefinition]:
+        """Return provider-agnostic definitions for registered tools, optionally filtered."""
         defs = list(TOOL_DEFINITIONS)
         if self.mcp:
             defs.extend(self.mcp.tool_definitions)
+        if allowed_tools is not None:
+            defs = [d for d in defs if d.name in allowed_tools]
         return defs
 
     def shutdown(self) -> None:
@@ -69,8 +71,23 @@ class ToolRegistry:
         if self.mcp:
             self.mcp.shutdown()
 
-    def execute(self, tool_call: ToolCall) -> ToolResult:
+    def execute(
+        self,
+        tool_call: ToolCall,
+        allowed_tools: set[str] | None = None,
+        timeout_override: float | None = None,
+    ) -> ToolResult:
         """Dispatch a tool call to its respective handler."""
+        if allowed_tools is not None and tool_call.name not in allowed_tools:
+            return ToolResult(
+                tool_use_id=tool_call.id,
+                content=(
+                    f"Policy violation: Tool '{tool_call.name}' is not permitted "
+                    "in the current execution phase."
+                ),
+                is_error=True,
+            )
+
         handler = self._handlers.get(tool_call.name)
         if not handler:
             return ToolResult(
@@ -79,9 +96,22 @@ class ToolRegistry:
                 is_error=True,
             )
 
+        input_args = dict(tool_call.input or {})
+        if timeout_override is not None and tool_call.name in (
+            "run_command",
+            "run_tests",
+            "verify_output",
+        ):
+            capped = max(1, int(timeout_override))
+            existing_timeout = input_args.get("timeout")
+            if isinstance(existing_timeout, (int, float)) and existing_timeout > 0:
+                input_args["timeout"] = min(existing_timeout, capped)
+            else:
+                input_args["timeout"] = capped
+
         try:
             result: ToolResult = handler(
-                input_args=tool_call.input or {},
+                input_args=input_args,
                 project_dir=self.project_dir,
                 safety=self.safety,
                 ui=self.ui,

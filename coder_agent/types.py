@@ -16,6 +16,63 @@ class AgentPhase(str, Enum):
     DIAGNOSE = "DIAGNOSE"
 
 
+class ExecutionStatus(str, Enum):
+    """Lifecycle and termination states of a single agent execution run."""
+
+    CREATED = "created"
+    INITIALIZING = "initializing"
+    RUNNING = "running"
+    PAUSED = "paused"
+    CANCELLING = "cancelling"
+    RECOVERING = "recovering"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+    TIMED_OUT = "timed_out"
+    BUDGET_EXCEEDED = "budget_exceeded"
+    LOOP_DETECTED = "loop_detected"
+
+    @property
+    def is_terminal(self) -> bool:
+        """Return True if this state represents a finished, immutable run."""
+        return self in {
+            ExecutionStatus.COMPLETED,
+            ExecutionStatus.FAILED,
+            ExecutionStatus.CANCELLED,
+            ExecutionStatus.TIMED_OUT,
+            ExecutionStatus.BUDGET_EXCEEDED,
+            ExecutionStatus.LOOP_DETECTED,
+        }
+
+    @property
+    def is_resumable(self) -> bool:
+        """Return True if a run in this state can be resumed or recovered."""
+        return self in {
+            ExecutionStatus.PAUSED,
+            ExecutionStatus.INITIALIZING,
+            ExecutionStatus.RUNNING,
+            ExecutionStatus.CANCELLING,
+            ExecutionStatus.RECOVERING,
+        }
+
+
+class TerminationReason(str, Enum):
+    """Structured reason explaining why a run paused, failed, or terminated."""
+
+    SUCCESS = "success"
+    MAX_ITERATIONS = "max_iterations"
+    MAX_REPLAN_CYCLES = "max_replan_cycles"
+    EXECUTION_TIMEOUT = "execution_timeout"
+    TOKEN_BUDGET_EXCEEDED = "token_budget_exceeded"
+    COST_BUDGET_EXCEEDED = "cost_budget_exceeded"
+    REPEATED_TOOL_LOOP = "repeated_tool_loop"
+    USER_CANCELLED = "user_cancelled"
+    USER_PAUSED = "user_paused"
+    UNEXPECTED_EXCEPTION = "unexpected_exception"
+    VERIFICATION_FAILED = "verification_failed"
+    CRASH_RECOVERY = "crash_recovery"
+
+
 @dataclass
 class ValidationCheck:
     """Result of a single validation check."""
@@ -95,3 +152,9 @@ class AgentResult:
     replan_count: int = 0
     phase_history: list[str] = field(default_factory=list)
     complexity: str = "simple"
+    run_id: str = ""
+    termination_status: str = ""
+    termination_reason: str = ""
+    elapsed_seconds: float = 0.0
+    total_iterations: int = 0
+    resumed_from_run_id: str = ""

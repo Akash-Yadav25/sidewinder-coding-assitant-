@@ -6,6 +6,7 @@ import pytest
 
 from coder_agent.providers.resilience import (
     RetryConfig,
+    RetryInterruptedError,
     calculate_backoff,
     execute_with_retry,
     is_retryable_exception,
@@ -133,3 +134,31 @@ def test_stream_with_retry_recovers(monkeypatch):
     chunks = list(stream_with_retry(create_stream, RetryConfig(max_retries=3, initial_backoff=0.01)))
     assert chunks == ["ok"]
     assert attempts == 2
+
+
+def test_retry_aborts_immediately_when_cancelled():
+    cancelled = False
+    attempts = 0
+    sleep_called = 0
+
+    def sleep_fn(seconds: float) -> None:
+        nonlocal sleep_called, cancelled
+        sleep_called += 1
+        cancelled = True
+
+    def work():
+        nonlocal attempts
+        attempts += 1
+        raise CustomRateLimitError("429")
+
+    cfg = RetryConfig(
+        max_retries=5,
+        initial_backoff=10.0,
+        cancel_check=lambda: cancelled,
+        sleep_fn=sleep_fn,
+    )
+    with pytest.raises(RetryInterruptedError):
+        execute_with_retry(work, cfg)
+
+    assert attempts == 1
+    assert sleep_called == 1

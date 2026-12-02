@@ -207,3 +207,83 @@ def test_command_reasoning(capsys):
     assert res_invalid.handled
     captured_inv = capsys.readouterr()
     assert "Invalid reasoning mode" in captured_inv.out
+
+
+def test_command_runs_and_resume(tmp_path: Path, capsys):
+    from coder_agent.cli import parse_args
+    from coder_agent.storage import ExecutionRunRecord, SessionStore
+    from coder_agent.types import AgentResult
+
+    store = SessionStore(tmp_path)
+    sid = store.create_session(session_id="sess_cmd")
+    store.upsert_execution_run(
+        ExecutionRunRecord(
+            run_id="run_cmd_1",
+            session_id=sid,
+            requirement="Implement parser fix",
+            mode="pav",
+            status="paused",
+            current_phase="ACT",
+            cycle=0,
+            total_iterations=2,
+            input_tokens=150,
+            output_tokens=50,
+            total_cost_usd=0.0012,
+            state_json="{}",
+        )
+    )
+
+    agent = MagicMock()
+    agent.session_id = sid
+    agent.storage = store
+    agent.resume.return_value = AgentResult(
+        success=True,
+        summary="Completed resumed run",
+        checkpoint_id="chk_resumed",
+        total_tokens=TokenUsage(200, 75),
+        run_id="run_cmd_1",
+        termination_status="completed",
+    )
+
+    ui = UI(use_colors=False)
+    cfg = Config(project_dir=str(tmp_path), max_execution_seconds=300.0, max_run_tokens=50000)
+    handler = SlashCommandHandler(agent, ui, cfg)
+
+    res_runs = handler.handle("/runs", TokenUsage(), None)
+    assert res_runs.handled
+    out_runs = capsys.readouterr().out
+    assert "run_cmd_1" in out_runs
+    assert "[paused]" in out_runs
+
+    res_cfg = handler.handle("/config", TokenUsage(), None)
+    assert res_cfg.handled
+    out_cfg = capsys.readouterr().out
+    assert "Max Run Tokens:" in out_cfg
+    assert "50,000" in out_cfg
+
+    res_resume = handler.handle("/resume run_cmd_1", TokenUsage(), None)
+    assert res_resume.handled
+    assert res_resume.new_checkpoint_id == "chk_resumed"
+    assert res_resume.tokens_used == TokenUsage(200, 75)
+    agent.resume.assert_called_once_with("run_cmd_1")
+
+    # Verify CLI flags parse cleanly
+    ns = parse_args(
+        [
+            "--max-time",
+            "120",
+            "--max-token-budget",
+            "20000",
+            "--max-cost",
+            "1.5",
+            "--completion-policy",
+            "strict",
+            "--interrupt-behavior",
+            "cancel",
+        ]
+    )
+    assert ns.max_execution_seconds == 120.0
+    assert ns.max_run_tokens == 20000
+    assert ns.max_cost_usd == 1.5
+    assert ns.completion_policy == "strict"
+    assert ns.interrupt_behavior == "cancel"
